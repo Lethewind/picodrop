@@ -1,0 +1,74 @@
+package dev.lethewind.picodrop
+
+import android.net.Uri
+import java.io.File
+import java.io.InputStream
+import java.net.InetAddress
+
+enum class Kind { TEXT, URL, CBZ, PDF, VIDEO, IMAGE, APK, FILE }
+enum class Lane { INBOX, OUTBOX }
+
+data class DropItem(
+    val id: String,
+    val kind: Kind,
+    val name: String,
+    val text: String? = null,
+    val size: Long = 0,
+    val mime: String = "text/plain",
+    val sha256: String? = null,
+    val lane: Lane = Lane.INBOX,
+    val pinned: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis()
+) {
+    internal val biliVideo by lazy {
+        if (kind == Kind.TEXT || kind == Kind.URL) text?.let(BiliVideo::parse) else null
+    }
+}
+
+data class Transfer(val id: String, val name: String, val bytes: Long, val total: Long, val lane: Lane)
+data class Pairing(
+    val code: String = "",
+    val expiresAt: Long = 0,
+    val pairedCount: Int = 0,
+    val autoExpire: Boolean = true
+)
+
+data class TrayState(
+    val address: String = "",
+    val pairing: Pairing = Pairing(),
+    val items: List<DropItem> = emptyList(),
+    val transfers: List<Transfer> = emptyList(),
+    val status: String = "正在连接局域网"
+)
+
+/** Main-thread callbacks. A new code must be requested after successful use. */
+interface TrayActions {
+    fun newCode()
+    fun revokeAll()
+    fun autoExpire(enabled: Boolean)
+    fun open(item: DropItem)
+    fun copy(item: DropItem)
+    fun pin(item: DropItem)
+    fun clear()
+    fun sendBack(item: DropItem)
+    fun sendText(text: String)
+    fun sendClipboard()
+    fun pickFile()
+    fun sendUri(uri: Uri)
+}
+
+/** Synchronous, invoked on an I/O thread. File ownership moves only on success. */
+interface DropQueue {
+    fun receiveText(kind: Kind, text: String): DropItem
+    fun receiveFile(file: File, name: String, mime: String, sha256: String): DropItem
+    fun outbox(): List<DropItem>
+    fun openOutbox(id: String): InputStream?
+    fun acknowledge(id: String): Boolean
+}
+
+interface Relay : AutoCloseable {
+    fun start(address: InetAddress, port: Int): Int
+    fun newCode()
+    fun revokeAll()
+    fun autoExpire(enabled: Boolean)
+}

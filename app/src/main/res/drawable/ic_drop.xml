@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- PicoDrop mark: a pearl drop resting in a smoked glass tile. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:pathData="M34,4H74A30,30 0,0 1,104 34V74A30,30 0,0 1,74 104H34A30,30 0,0 1,4 74V34A30,30 0,0 1,34 4Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="linear" android:startX="12" android:startY="12" android:endX="96" android:endY="96">
+                <item android:offset="0" android:color="#FF34353A" />
+                <item android:offset="1" android:color="#FF131417" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Drop -->
+    <path android:pathData="M54,24C54,24 34,46 34,60.5A20,20 0,0 0,74 60.5C74,46 54,24 54,24Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="linear" android:startX="40" android:startY="32" android:endX="68" android:endY="80">
+                <item android:offset="0" android:color="#FFFFFFFF" />
+                <item android:offset="1" android:color="#FFC9C7C3" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Edge light, 45 degrees from the top left -->
+    <path
+        android:pathData="M34,5H74A29,29 0,0 1,103 34V74A29,29 0,0 1,74 103H34A29,29 0,0 1,5 74V34A29,29 0,0 1,34 5Z"
+        android:strokeWidth="2">
+        <aapt:attr name="android:strokeColor">
+            <gradient android:type="linear" android:startX="12" android:startY="12" android:endX="96" android:endY="96">
+                <item android:offset="0" android:color="#6BFFFFFF" />
+                <item android:offset="1" android:color="#0DFFFFFF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

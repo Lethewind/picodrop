@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0e0f12">
+  <title>PicoDrop 发送</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body data-link="unpaired">
+  <header class="top">
+    <h1>PicoDrop</h1>
+    <p class="link"><span class="dot" aria-hidden="true"></span><span id="link-text">正在连接</span></p>
+    <button id="forget" class="quiet" type="button" hidden>断开</button>
+  </header>
+
+  <main>
+    <section id="pair" class="glass pair" aria-labelledby="pair-title">
+      <h2 id="pair-title">输入六位码</h2>
+      <p id="pair-help" class="soft">正在确认去哪里取码。</p>
+      <form id="pair-form" novalidate>
+        <div class="code">
+          <input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code"
+            autocapitalize="off" spellcheck="false" aria-labelledby="pair-title" aria-describedby="pair-help pair-error">
+          <div class="cells" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+        </div>
+        <p id="pair-error" class="error" role="alert"></p>
+        <button id="pair-submit" class="primary" type="submit" disabled>配对</button>
+        <button id="reconnect" class="quiet" type="button" hidden>重新连接</button>
+      </form>
+    </section>
+
+    <section id="tray" class="glass tray" aria-labelledby="tray-title">
+      <div class="scene" aria-hidden="true">
+        <div class="sheet sheet-a"></div>
+        <div class="sheet sheet-c"></div>
+        <div class="sheet sheet-b">
+          <svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6.5 10.5 12 5l5.5 5.5"/></svg>
+        </div>
+      </div>
+      <h2 id="tray-title">
+        <span class="when-idle"><span class="fine">拖到这里，送进头显</span><span class="coarse">选好文件，送进头显</span></span>
+        <span class="when-drag">松手就发送</span>
+      </h2>
+      <p id="tray-help" class="soft">
+        <span class="fine">文件、文字和网址都可以，一次能拖多个。</span>
+        <span class="coarse">照片、视频和文档都可以，一次能选多个。</span>
+        <span class="when-unpaired">配对前放进来的，会在配对后自动发送。</span>
+      </p>
+      <button id="pick" class="primary" type="button">选择文件</button>
+      <input id="files" type="file" multiple hidden>
+    </section>
+
+    <section id="compose" class="glass compose" aria-labelledby="compose-title" hidden>
+      <h2 id="compose-title" class="sr"><label for="text">发文字或网址</label></h2>
+      <form id="text-form" novalidate>
+        <textarea id="text" rows="2" placeholder="粘贴或输入文字、网址" aria-describedby="text-note"></textarea>
+        <div class="row">
+          <p id="text-note" class="soft"></p>
+          <button id="text-submit" class="primary" type="submit" disabled>发送文字</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="queue" class="glass queue" aria-labelledby="queue-title" hidden>
+      <div class="row">
+        <h2 id="queue-title">本次发送</h2>
+        <div class="tools">
+          <button id="retry-all" class="quiet" type="button" hidden>全部重试</button>
+          <button id="clear-done" class="quiet" type="button" hidden>清除已送达</button>
+        </div>
+      </div>
+      <p id="keep-open" class="soft" hidden>发送期间请保持页面打开，手机不要锁屏。</p>
+      <ul id="items"></ul>
+    </section>
+  </main>
+
+  <footer class="soft">内容只经过局域网，传输未加密，请在信任的网络里使用。刷新或关闭页面后需要重新配对。</footer>
+  <p id="live" class="sr" role="status"></p>
+  <noscript><p class="glass noscript">这个页面需要启用 JavaScript 才能发送。</p></noscript>
+
+  <template id="item-template">
+    <li class="item">
+      <span class="badge" aria-hidden="true"></span>
+      <div class="body">
+        <p class="name"><i class="kind" aria-hidden="true"></i><span class="title"></span></p>
+        <p class="meta"></p>
+        <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100"><i class="hashed"></i><i class="sent"></i></div>
+      </div>
+      <div class="acts">
+        <button class="retry quiet" type="button">重试</button>
+        <button class="drop quiet" type="button">取消</button>
+      </div>
+    </li>
+  </template>
+</body>
+</html>
