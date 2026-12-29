@@ -7,6 +7,7 @@ import java.io.DataInputStream
 import java.io.EOFException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.URLEncoder
 import java.nio.charset.CharacterCodingException
 
 internal const val BINARY = "application/octet-stream"
@@ -148,19 +149,24 @@ internal class Response(private val output: OutputStream, private val onWrite: (
         output.write(bytes)
     }
 
-    fun stream(source: InputStream, type: String, length: Long, progress: (Long) -> Unit) {
-        headers(200, type, length)
+    /** A [download] name marks the body as an attachment, so no browser renders it on this origin. */
+    fun stream(
+        source: InputStream, type: String, length: Long, download: String? = null, progress: (Long) -> Unit
+    ) {
+        // Percent-encoding leaves nothing in the name that could end the header or form a path.
+        val name = download?.let { URLEncoder.encode(it, "UTF-8").replace("+", "%20").replace("*", "%2A") }
+        headers(200, type, length, name?.let { "Content-Disposition: attachment; filename*=UTF-8''$it\r\n" }.orEmpty())
         source.copyExactly(output, length) {
             onWrite()
             progress(it)
         }
     }
 
-    private fun headers(status: Int, type: String, length: Long) {
+    private fun headers(status: Int, type: String, length: Long, extra: String = "") {
         started = true
         val reason = if (status == 200) "OK" else "Error"
         val block = "HTTP/1.1 $status $reason\r\n" +
-            "Content-Type: $type\r\nContent-Length: $length\r\n" +
+            "Content-Type: $type\r\nContent-Length: $length\r\n$extra" +
             "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n" +
             "Referrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n"
         output.write(block.toByteArray())

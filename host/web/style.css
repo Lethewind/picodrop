@@ -249,6 +249,7 @@ textarea:focus-visible { outline: none; }
 .meta { color: var(--soft); font-size: .8125rem; line-height: 1.5; font-variant-numeric: tabular-nums; font-feature-settings: "tnum"; overflow-wrap: anywhere; }
 [data-state="failed"] .meta, [data-state="unsure"] .meta { color: var(--bad); }
 .acts { display: flex; gap: 4px; }
+#returns-empty { padding: 4px 12px 14px 0; }
 /* Pale layer: bytes hashed here. Bright layer: bytes the receiver confirmed, with a warm glow. */
 .bar { position: relative; height: 3px; margin: 10px 0 4px; border-radius: 2px; background: rgba(255, 255, 255, .1); }
 .bar i { position: absolute; inset: 0; border-radius: 2px; transform: scaleX(0); transform-origin: left; transition: transform .3s linear; }

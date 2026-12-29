@@ -24,7 +24,9 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.io.File
+import java.io.FilterInputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.InetAddress
 import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
@@ -470,6 +472,86 @@ class LanRelayTest {
         assertTrue(queue.outbox().isEmpty())
     }
 
+    @Test
+    fun bundledPageIsServedWithoutAnyOutsideReference() {
+        for (path in listOf("/", "/app.js", "/style.css")) {
+            val text = client.send("GET", path, length = null).body.decodeToString()
+            val links = Regex("(?:https?:)?//[\\w-]+(?:\\.[\\w-]+)+").findAll(text).map { it.value }.toList()
+            assertEquals(path, emptyList<String>(), links.filterNot { it.endsWith("//www.w3.org") })
+        }
+    }
+
+    @Test
+    fun aFullTrayRefusesABatchBeforeItsBytesAreSent() {
+        val token = pair()
+        queue.free = 2
+        val first = create(token, 1)
+        val second = create(token, 1)
+        val refused = client.post("/v1/uploads", metadata(1), token).json(507)
+        assertEquals("Tray full", refused.getString("error"))
+        assertEquals(2, staging.listFiles()!!.size)
+        for (id in listOf(first, second)) client.send("DELETE", "/v1/uploads/$id", token).json()
+        queue.free = 0
+        client.post("/v1/messages", JSONObject().put("kind", "text").put("text", "x"), token).json(507)
+        assertTrue(queue.texts.isEmpty())
+    }
+
+    @Test
+    fun downloadsCarryAnEncodedAttachmentNameAndCountAsDelivered() {
+        val token = pair()
+        queue.rename("../季度 报告*\"; x=\r\nSet-Cookie: a.pdf")
+        assertTrue(queue.delivered.isEmpty())
+        val reply = client.send("GET", "/v1/outbox/doc", token)
+        assertEquals(200, reply.status)
+        assertArrayEquals(queue.bytes, reply.body)
+        val header = reply.headers.getValue("content-disposition")
+        assertTrue(header.matches(Regex("attachment; filename\\*=UTF-8''[A-Za-z0-9._%-]+")))
+        assertEquals("nosniff", reply.headers["x-content-type-options"])
+        // The transfer is recorded, but only an explicit acknowledgement removes the item.
+        assertEquals(listOf("doc"), queue.delivered.toList())
+        assertEquals(2, queue.outbox().size)
+    }
+
+    @Test
+    fun outboxPathsCannotLeaveTheQueue() {
+        val token = pair()
+        for (id in listOf("..", ".", "../doc", "%2e%2e", "doc/..", "doc?x=1", "..%2fdoc", "doc%00", "", "missing")) {
+            client.send("GET", "/v1/outbox/$id", token).json(404)
+            client.send("DELETE", "/v1/outbox/$id", token).json(404)
+        }
+        client.send("GET", "/v1/outbox/doc").json(401)
+        assertTrue(queue.delivered.isEmpty())
+        assertEquals(2, queue.outbox().size)
+    }
+
+    @Test
+    fun lostFilesAreNotOffered() {
+        val token = pair()
+        queue.lose()
+        val list = client.send("GET", "/v1/outbox", token).json().getJSONArray("items")
+        assertEquals(1, list.length())
+        assertEquals("note", list.getJSONObject(0).getString("id"))
+    }
+
+    @Test
+    fun revokingTurnsListAndDownloadFrom200To401AndCutsARunningDownload() {
+        val token = pair()
+        client.send("GET", "/v1/outbox", token).json(200)
+        assertEquals(200, client.send("GET", "/v1/outbox/doc", token).status)
+        queue.delivered.clear()
+        queue.whileReading = { relay.revokeAll() }
+        client.connect().use { socket ->
+            socket.getOutputStream().write(("GET /v1/outbox/doc HTTP/1.1\r\nHost: localhost\r\n" +
+                "Authorization: Bearer $token\r\n\r\n").toByteArray())
+            assertTrue(socket.getInputStream().readBytes().size < queue.bytes.size)
+        }
+        assertTrue(queue.delivered.isEmpty())
+        client.send("GET", "/v1/outbox", token).json(401)
+        client.send("GET", "/v1/outbox/doc", token).json(401)
+        client.send("DELETE", "/v1/outbox/doc", token).json(401)
+        client.post("/v1/uploads", metadata(1), token).json(401)
+    }
+
     private fun attempt(code: String) = client.post("/v1/pair", JSONObject().put("code", code))
     private fun pair() = attempt(pairing.code).json().getString("token")
 
@@ -527,7 +609,25 @@ class LanRelayTest {
         }
 
         override fun outbox() = items.toList()
-        override fun openOutbox(id: String) = if (id == "doc") bytes.inputStream() else null
+        val delivered = CopyOnWriteArrayList<String>()
+        @Volatile var free = 256
+        @Volatile var whileReading: (() -> Unit)? = null
+
+        fun rename(name: String) { items[1] = items[1].copy(name = name) }
+        fun lose() { items[1] = items[1].copy(missing = true) }
+
+        override fun openOutbox(id: String): InputStream? {
+            if (id != "doc") return null
+            val interrupt = whileReading ?: return bytes.inputStream()
+            return object : FilterInputStream(bytes.inputStream()) {
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    interrupt()
+                    return super.read(b, off, len)
+                }
+            }
+        }
+        override fun delivered(id: String) { delivered.add(id) }
+        override fun remaining() = free
         override fun acknowledge(id: String) = items.removeIf { it.id == id }
     }
 

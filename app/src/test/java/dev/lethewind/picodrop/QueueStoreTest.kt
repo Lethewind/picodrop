@@ -1,8 +1,10 @@
 package dev.lethewind.picodrop
 
 import android.app.Application
+import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
 import java.io.File
+import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 import org.junit.After
@@ -144,5 +146,71 @@ class QueueStoreTest {
         assertNotNull(events.first())
         assertNull(events.last())
         assertThrows(IllegalArgumentException::class.java) { importer.send(Uri.parse("file:///private")) }
+    }
+
+    @Test fun cleanupRemovesOnlyFinishedItemsOfOneLane() {
+        val opened = receive("opened.pdf")
+        val fresh = receive("fresh.pdf")
+        val pinned = receive("pinned.pdf")
+        val lost = receive("lost.pdf")
+        val source = receive("source.pdf")
+        val returned = store.sendBack(source.id)
+        val waiting = store.sendText("还没取走")
+        store.markDone(opened.id)
+        store.markDone(pinned.id)
+        store.pin(pinned.id)
+        assertTrue(store.fileFor(lost.id)!!.delete())
+        store.clearFinished(Lane.INBOX)
+        // Sending back finishes the inbox copy, while the bytes live on in the outbox.
+        assertEquals(setOf(fresh.id, pinned.id, returned.id, waiting.id), items.map { it.id }.toSet())
+        assertArrayEquals(bytes, store.openOutbox(returned.id)!!.use { it.readBytes() })
+        store.clearFinished(Lane.OUTBOX)
+        assertEquals(2, store.outbox().size)
+        store.delivered(returned.id)
+        assertTrue(store.outbox().single { it.id == returned.id }.done)
+        store.clearFinished(Lane.OUTBOX)
+        assertEquals(waiting.id, store.outbox().single().id)
+        store.close()
+        load()
+        assertTrue(items.single { it.id == pinned.id }.done)
+    }
+
+    @Test fun lostFilesAreFlaggedAndCannotBeSentBack() {
+        val lost = receive("lost.pdf")
+        val returned = store.sendBack(lost.id)
+        assertTrue(store.fileFor(lost.id)!!.delete())
+        store.restore()
+        assertTrue(items.all { it.missing && it.finished })
+        assertNull(store.openOutbox(returned.id))
+        assertThrows(IOException::class.java) { store.sendBack(lost.id) }
+    }
+
+    @Test fun capacityIsReportedAndEnforced() {
+        assertEquals(256, store.remaining())
+        repeat(256) { store.receiveText(Kind.TEXT, "$it") }
+        assertEquals(0, store.remaining())
+        assertThrows(IOException::class.java) { store.receiveText(Kind.TEXT, "one more") }
+    }
+
+    @Test fun upgradesATrayFromTheFirstReleaseInPlace() {
+        store.close()
+        val path = app.getDatabasePath("tray.db")
+        SQLiteDatabase.deleteDatabase(path)
+        SQLiteDatabase.openOrCreateDatabase(path, null).use { db ->
+            db.execSQL("""CREATE TABLE drops (
+                id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL,
+                body TEXT, size INTEGER NOT NULL, mime TEXT NOT NULL, sha TEXT,
+                lane TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
+                created INTEGER NOT NULL, blob TEXT)""")
+            db.execSQL("INSERT INTO drops VALUES ('old','TEXT','文本','旧笔记',9,'text/plain',NULL,'INBOX',1,5,NULL)")
+            db.version = 1
+        }
+        load()
+        val old = items.single()
+        assertEquals("旧笔记", old.text)
+        assertTrue(old.pinned)
+        assertFalse(old.done)
+        store.markDone("old")
+        assertTrue(items.single().done)
     }
 }

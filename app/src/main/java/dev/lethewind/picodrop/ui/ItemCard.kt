@@ -17,7 +17,7 @@ import dev.lethewind.picodrop.DropItem
 import dev.lethewind.picodrop.Kind
 import dev.lethewind.picodrop.Lane
 import dev.lethewind.picodrop.TrayActions
-import dev.lethewind.picodrop.readingFormat
+import dev.lethewind.picodrop.partner
 import java.util.Locale
 
 /** Identity of a content type: name, a low-chroma dot, a line icon and what a tap does. */
@@ -110,7 +110,7 @@ internal class ItemCard(context: Context, actions: TrayActions, onThrow: (ItemCa
         contentDescription = "甩回电脑"
         tooltipText = "放进待取回列表，等电脑来取"
     }
-    private val waiting = context.label(13f, Ink.TERTIARY).apply { text = "等电脑来取" }
+    private val waiting = context.label(13f, Ink.TERTIARY)
     private val pin = context.iconButton(Glyph.PIN, "置顶") { actions.pin(item) }
     private var bound: DropItem? = null
     private var shallow: Boolean? = null
@@ -196,15 +196,13 @@ internal class ItemCard(context: Context, actions: TrayActions, onThrow: (ItemCa
 
     fun bind(next: DropItem, now: Long) {
         item = next
-        meta.show(if (next.kind == Kind.URL) ageLabel(next.createdAt, now)
-            else "${sizeLabel(next.size)} · ${ageLabel(next.createdAt, now)}")
+        // The state leads, so a narrow card shortens the age instead.
+        val progress = if (next.missing) "已失效" else if (next.done && next.lane == Lane.INBOX) "已处理" else null
+        meta.show(listOfNotNull(progress, sizeLabel(next.size).takeIf { next.kind != Kind.URL },
+            ageLabel(next.createdAt, now)).joinToString(" · "))
         if (bound == next) return
         val look = Look.of(next.kind)
-        val verb = when {
-            next.readingFormat != null -> "用 OmniRead 研读"
-            next.biliVideo != null -> "用 BiliSpace 开播"
-            else -> look.verb
-        }
+        val verb = next.partner?.let { "在 ${it.label} 打开" } ?: look.verb
         primary.show(verb)
         copy.visibility = if (next.kind == Kind.TEXT && next.biliVideo == null) GONE else VISIBLE
         if (bound?.kind != next.kind) {
@@ -238,6 +236,7 @@ internal class ItemCard(context: Context, actions: TrayActions, onThrow: (ItemCa
         val inbox = next.lane == Lane.INBOX
         back.visibility = if (inbox) VISIBLE else GONE
         waiting.visibility = if (inbox) GONE else VISIBLE
+        waiting.show(if (next.missing) "文件已失效" else if (next.done) "电脑已取过" else "等电脑来取")
         pin.setImageDrawable(GlyphDrawable(if (next.pinned) Glyph.PINNED else Glyph.PIN,
             if (next.pinned) Ink.PRIMARY else Ink.TERTIARY, dp(18)))
         pin.contentDescription = if (next.pinned) "取消置顶" else "置顶"
@@ -246,7 +245,7 @@ internal class ItemCard(context: Context, actions: TrayActions, onThrow: (ItemCa
         background = if (next.pinned) Smoke(dp(26f), 0x21FFFFFF, 0x0FFFFFFF, dp(1f), lift = true, rimLight = 0.30f)
             else Smoke(dp(26f), 0x17FFFFFF, 0x0AFFFFFF, dp(1f), lift = true)
         contentDescription = listOf(look.label, if (next.kind == Kind.TEXT) opening.take(80) else title.text,
-            if (next.pinned) "已置顶" else "", "点按$verb").filter { it.isNotEmpty() }.joinToString("，")
+            if (next.pinned) "已置顶" else "", progress.orEmpty(), "点按$verb").filter { it.isNotEmpty() }.joinToString("，")
         bound = next
         fitLines()
     }

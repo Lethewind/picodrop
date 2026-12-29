@@ -71,12 +71,24 @@
       <div class="row">
         <h2 id="queue-title">本次发送</h2>
         <div class="tools">
+          <button id="cancel-all" class="quiet" type="button" hidden>全部取消</button>
           <button id="retry-all" class="quiet" type="button" hidden>全部重试</button>
           <button id="clear-done" class="quiet" type="button" hidden>清除已送达</button>
         </div>
       </div>
+      <p id="total" class="soft" hidden></p>
       <p id="keep-open" class="soft" hidden>发送期间请保持页面打开，手机不要锁屏。</p>
       <ul id="items"></ul>
+    </section>
+
+    <section id="returns" class="glass queue" aria-labelledby="returns-title" hidden>
+      <div class="row">
+        <h2 id="returns-title">头显发来的</h2>
+        <button id="refresh" class="quiet" type="button">刷新</button>
+      </div>
+      <p id="returns-note" class="error" role="status"></p>
+      <p id="returns-empty" class="soft">在头显里点“甩回”，或从头显发送文字和文件，就会出现在这里。</p>
+      <ul id="return-items"></ul>
     </section>
   </main>
 
@@ -95,6 +107,20 @@
       <div class="acts">
         <button class="retry quiet" type="button">重试</button>
         <button class="drop quiet" type="button">取消</button>
+      </div>
+    </li>
+  </template>
+
+  <template id="return-template">
+    <li class="item">
+      <span class="badge" aria-hidden="true"></span>
+      <div class="body">
+        <p class="name"><i class="kind" aria-hidden="true"></i><span class="title"></span></p>
+        <p class="meta"></p>
+        <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" hidden><i class="sent"></i></div>
+      </div>
+      <div class="acts">
+        <button class="act quiet" type="button">下载</button>
       </div>
     </li>
   </template>

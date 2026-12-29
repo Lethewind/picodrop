@@ -73,6 +73,7 @@ class DropTrayVisualTest {
         override fun copy(item: DropItem) { calls += "copy:${item.id}" }
         override fun pin(item: DropItem) { calls += "pin:${item.id}" }
         override fun clear() { calls += "clear" }
+        override fun clearFinished(lane: Lane) { calls += "clearFinished:$lane" }
         override fun sendBack(item: DropItem) { calls += "sendBack:${item.id}" }
         override fun sendText(text: String) { calls += "sendText:$text" }
         override fun sendClipboard() { calls += "sendClipboard" }
@@ -172,12 +173,12 @@ class DropTrayVisualTest {
         visible().filter { it.isClickable && it.isEnabled && it !is ItemCard }.forEach { view ->
             val label = (view as? TextView)?.text?.toString() ?: view.contentDescription
             assertTrue("$name: small target $label ${view.height}", view.height >= 44)
-            if (view is TextView && view.layout != null && view !== tray.composer.input) {
+            if (view is TextView && view.layout != null && view !is android.widget.EditText) {
                 assertEquals("$name: truncated $label", 0, view.layout.getEllipsisCount(0))
             }
         }
         // No label may lose part of a line to its own box, however tight the card.
-        visible().filterIsInstance<TextView>().filter { it.layout != null && it !== tray.composer.input }.forEach {
+        visible().filterIsInstance<TextView>().filter { it.layout != null && it !is android.widget.EditText }.forEach {
             assertTrue("$name: sliced ${it.text}", it.layout.height <= it.height - it.paddingTop - it.paddingBottom)
         }
     }
@@ -292,11 +293,11 @@ class DropTrayVisualTest {
         show(state(listOf(text, link) + docs))
         snapshot("11-ecosystem")
         for (doc in docs) {
-            tap(find("用 OmniRead 研读", card(doc.id)))
+            tap(find("在 OmniRead 打开", card(doc.id)))
             expect("open:${doc.id}")
         }
         for (id in listOf("bv", "short")) {
-            tap(find("用 BiliSpace 开播", card(id))); expect("open:$id")
+            tap(find("在 BiliSpace 打开", card(id))); expect("open:$id")
             tap(find("复制", card(id))); expect("copy:$id")
         }
         resize(1100, 800)
@@ -449,6 +450,99 @@ class DropTrayVisualTest {
                 assertTrue("contrast $ratio at $x,$y", ratio >= 4.5)
             }
         }
+    }
+
+    private fun shown() = visible().filterIsInstance<ItemCard>().map { it.item.id }.toSet()
+
+    @Test fun typeChipsAndKeywordsNarrowTheCards() {
+        show(state())
+        for ((chip, expected) in mapOf(
+            "视频" to setOf("video"), "文档" to setOf("cbz", "pdf", "file"), "图片" to setOf("image"),
+            "文本与链接" to setOf("text", "url"), "全部" to items.filter { it.lane == Lane.INBOX }.map { it.id }.toSet()
+        )) {
+            tap(find(chip)); settle()
+            assertEquals(chip, expected, shown())
+        }
+        val search = tray.filters.search
+        for ((query, expected) in mapOf(
+            "评审" to setOf("pdf"), " EXAMPLE.com " to setOf("url"), "omniread" to setOf("cbz", "pdf", "file"),
+            "山间 4k" to setOf("video"), "拖拽高亮" to setOf("text")
+        )) {
+            search.setText(query); settle()
+            assertEquals(query, expected, shown())
+        }
+        search.setText("omniread")
+        tap(find("文档")); settle()
+        snapshot("13-filtered")
+        // Updates keep the filter, the keyword and the focus.
+        search.requestFocus()
+        show(state(items + item("new", Kind.PDF, "新到的.pdf", 0) + item("other", Kind.IMAGE, "新到的.png", 0)))
+        assertEquals(setOf("cbz", "pdf", "file", "new"), shown())
+        assertTrue(search.isFocused)
+        tap(find("图片")); settle()
+        assertNotNull(find("没有符合条件的内容"))
+        snapshot("14-no-match")
+        tap(find("清除筛选")); settle()
+        assertEquals("", search.text.toString())
+        assertEquals(10, shown().size)
+        expect()
+    }
+
+    @Test fun cleanupCountsFinishedItemsOfTheCurrentLaneAndAsksOnce() {
+        val used = items.map {
+            when (it.id) {
+                "cbz", "text", "out1" -> it.copy(done = true)
+                "pdf", "out2" -> it.copy(missing = true)
+                else -> it
+            }
+        }
+        show(state())
+        assertFalse(find("清理已完成").isEnabled)
+        show(state(used))
+        snapshot("15-finished")
+        // The pinned comic is finished too, and stays.
+        tap(find("清理已完成")); expect()
+        tap(find("确认清理 2 项")); expect("clearFinished:INBOX")
+        tap(find("待取回 2")); settle()
+        assertNotNull(find("电脑已取过", card("out1")))
+        assertNotNull(find("文件已失效", card("out2")))
+        tap(find("清理已完成")); tap(find("确认清理 2 项")); expect("clearFinished:OUTBOX")
+    }
+
+    @Test fun anEmptyListHidesTheFiltersAndForgetsThem() {
+        show(state())
+        tap(find("视频"))
+        tray.filters.search.setText("没有这个词")
+        show(state(emptyList()))
+        assertFalse(visible().any { it is FilterBar })
+        assertNotNull(find("托盘还空着"))
+        show(state())
+        assertFalse(tray.filters.active)
+        assertEquals(8, shown().size)
+    }
+
+    @Test fun recommendationsAndFiltersFitEveryWindow() {
+        val mixed = listOf(
+            item("clip", Kind.VIDEO, "山间晨雾.mp4", 1, 9_000), item("photo", Kind.IMAGE, "湖面.png", 2, 9_000).copy(mime = "image/png"),
+            item("epub", Kind.FILE, "小说.epub", 3, 9_000), item("cbr", Kind.FILE, "漫画.cbr", 4, 9_000),
+            item("bv", Kind.TEXT, "文本", 5, 12, "BV1aB2c3D4e5").copy(done = true)
+        )
+        show(state(mixed))
+        for ((w, h) in listOf(1280 to 800, 1040 to 640, 1100 to 800, 720 to 480)) {
+            resize(w, h)
+            for (chip in Shelf.entries) assertNotNull(find(chip.label))
+            assertNothingClipped("recommendations $w")
+            tap(find("清理已完成"))
+            assertNothingClipped("confirm $w")
+            assertTrue("search width at $w", tray.filters.search.width >= tray.dp(60))
+            idle(4000)
+        }
+        snapshot("16-compact-filters")
+        resize(1280, 800)
+        for (id in listOf("clip", "photo")) { tap(find("在 VibeWindow 打开", card(id))); expect("open:$id") }
+        for (id in listOf("epub", "cbr")) { tap(find("在 OmniRead 打开", card(id))); expect("open:$id") }
+        tap(card("photo").art); expect("open:photo")
+        snapshot("17-recommendations")
     }
 
     @Test fun labelsAreExact() {

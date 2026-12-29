@@ -1,6 +1,6 @@
 # PicoDrop
 
-PicoDrop v1.2 是跨设备局域网快传与空间剪贴板托盘。
+PicoDrop v1.3 是跨设备局域网快传与空间剪贴板托盘。
 
 在可信局域网内，可通过主机 CLI 或浏览器拖拽页面向头显发送文本、链接与文件，并将头显中显式回传的内容拉取到电脑。完整接口规范见 [PROTOCOL.md](PROTOCOL.md)。
 
@@ -60,6 +60,9 @@ Android 客户端在 `app/build.gradle` 中定义了 `mode` 维度的两个构�
 
 # 从仓库根目录运行主机端测试
 python3 -B -m unittest discover -s host/tests -v
+
+# 网页队列与下载逻辑测试，需要 Node.js 20+，无其他依赖
+node --test host/tests/web.test.js
 ```
 
 * Debug APK 输出路径为 `app/build/outputs/apk/spatial/debug/` 与 `app/build/outputs/apk/compat3d/debug/`。
@@ -140,6 +143,8 @@ pico-drop pull --output ./downloads --clipboard
 | 令牌来源与归属 | 用头显 6 位配对码换取头显令牌 | 用网关临时配对码换取**独立的仅上传浏览器令牌**；头显令牌保留在主机侧 |
 | 权限范围 | 持有头显令牌，拥有完整协议权限（上传及头显暴露的回传接口） | **仅限上传**（仅转发 `/v1/messages` 与 `/v1/uploads`），**不暴露** `/v1/outbox` 下载与删除 |
 
+直连头显时，页面还会列出头显回传的内容：文字和网址可一键复制，文件可逐个下载，校验 SHA-256 后由浏览器保存。下载不会从回传箱移除条目，由头显端清理。大文件会先在浏览器中收齐再保存，超大文件建议用 `pico-drop pull`。
+
 运行 `pico-drop web` 后，手机浏览器打开终端给出的地址，输入终端上的临时码，点选文件或拖入文件、网址、文字。中继默认监听所有 IPv4 接口的 8765 端口。`--bind` 可指定电脑的局域网地址，`--port 0` 自动选择端口。按 Ctrl+C 关闭中继。临时码过期或浏览器刷新后，重新启动中继获取新码。
 
 ## 文件类型、托盘操作与应用选择器
@@ -161,8 +166,9 @@ pico-drop pull --output ./downloads --clipboard
 
 * 普通文字卡点按复制，普通链接点按打开浏览器。用「甩回」把条目加入回传箱，也可以输入笔记、发送剪贴板、选择本地文件或拖入内容。
 * 置顶条目排在前面。点击「清空」再确认，会清除两个列表中的未置顶条目。置顶的回传条目仍会在主机成功取走后移出回传箱。
-* PDF、CBZ、ZIP 卡片可点「用 OmniRead 研读」。视频文件优先交给 VibeWindow。文件通过 `FileProvider` 临时只读分享，目标应用不可用时由系统选择器打开。
-* 收到 B 站视频链接、b23.tv 短链或独立 BV 号时，点「用 BiliSpace 开播」。复制按钮可保留完整原文。BiliSpace 不可用时转到浏览器，浏览器也不可用时复制规范链接。
+* 托盘顶部可按类型筛选、按关键词搜索。「清理已完成」再确认，会移除当前列表里已处理（打开、复制或甩回过）、电脑已取过和文件已失效的条目，置顶的会保留。
+* PDF、CBZ、ZIP、EPUB、CBR、CB7 卡片可点「在 OmniRead 打开」，视频和照片可点「在 VibeWindow 打开」。能否直达取决于已安装版本支持的格式。文件通过 `FileProvider` 临时只读分享，目标应用不可用时由系统选择器打开。
+* 收到 B 站视频链接、b23.tv 短链或独立 BV 号时，点「在 BiliSpace 打开」。复制按钮可保留完整原文。BiliSpace 不可用时转到浏览器，浏览器也不可用时复制规范链接。
 * 三个目标应用均先尝试空间版，再尝试兼容版。包名、链接格式与授权范围见[四应用联动契约](docs/ECOSYSTEM_HANDOFF.md)。
 
 ## 回传机制（Inbox 与 Outbox 隔离）

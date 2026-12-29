@@ -4,10 +4,14 @@ import android.webkit.MimeTypeMap
 import java.net.URI
 import java.util.UUID
 
-internal enum class ReadingFormat(val mime: String, val linkKind: String) {
+/** Formats without a [linkKind] are offered by MIME type only, so a reader that lacks them is skipped. */
+internal enum class ReadingFormat(val mime: String, val linkKind: String? = null) {
     PDF("application/pdf", "pdf"),
     CBZ("application/vnd.comicbook+zip", "comic"),
-    ZIP("application/zip", "comic");
+    ZIP("application/zip", "comic"),
+    EPUB("application/epub+zip"),
+    CBR("application/vnd.comicbook-rar"),
+    CB7("application/x-cb7");
 
     companion object {
         fun fromExtension(extension: String) = entries.firstOrNull { it.name.equals(extension, ignoreCase = true) }
@@ -30,6 +34,31 @@ internal fun videoMime(extension: String): String? = when (extension.lowercase()
     "webm" -> "video/webm"
     else -> null
 }
+
+// Older tray records can carry a generic MIME even for a named MP4.
+internal val DropItem.videoType: String?
+    get() = when (kind) {
+        Kind.VIDEO, Kind.FILE -> videoMime(name.substringAfterLast('.', ""))
+            ?: mime.takeIf { it.startsWith("video/") }
+        else -> null
+    }
+
+private val photoTypes = setOf("image/jpeg", "image/png", "image/webp", "image/heif", "image/heic", "image/avif")
+
+/** The companion app recommended on a card, whether or not it is installed. */
+internal enum class Partner(val label: String, val packageName: String) {
+    BILISPACE("BiliSpace", "dev.lethewind.bilispace"),
+    OMNIREAD("OmniRead", "dev.lethewind.omniread"),
+    VIBEWINDOW("VibeWindow", "dev.lethewind.vibewindow")
+}
+
+internal val DropItem.partner: Partner?
+    get() = when {
+        biliVideo != null -> Partner.BILISPACE
+        readingFormat != null -> Partner.OMNIREAD
+        videoType != null || (kind == Kind.IMAGE && mime in photoTypes) -> Partner.VIBEWINDOW
+        else -> null
+    }
 
 internal fun webLink(text: String): Boolean {
     if (!text.startsWith("https://", true) && !text.startsWith("http://", true)) return false

@@ -17,7 +17,7 @@ import java.util.UUID
 internal class QueueStore(
     context: Context,
     private val onChange: (List<DropItem>) -> Unit
-) : SQLiteOpenHelper(context, "tray.db", null, 1), DropQueue {
+) : SQLiteOpenHelper(context, "tray.db", null, 2), DropQueue {
     private val directory = File(context.filesDir, "items")
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -26,13 +26,16 @@ internal class QueueStore(
                 id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL,
                 body TEXT, size INTEGER NOT NULL, mime TEXT NOT NULL, sha TEXT,
                 lane TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
-                created INTEGER NOT NULL, blob TEXT
+                created INTEGER NOT NULL, blob TEXT,
+                done INTEGER NOT NULL DEFAULT 0
             )"""
         )
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) =
-        error("Unsupported queue version")
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        check(oldVersion == 1 && newVersion == 2) { "Unsupported queue version" }
+        db.execSQL("ALTER TABLE drops ADD COLUMN done INTEGER NOT NULL DEFAULT 0")
+    }
 
     // A process can stop between a file rename and a database commit, or after a delete.
     @Synchronized
@@ -63,7 +66,8 @@ internal class QueueStore(
             id = string("id")!!, kind = Kind.valueOf(string("kind")!!), name = string("name")!!,
             text = string("body"), size = long("size"), mime = string("mime")!!,
             sha256 = string("sha"), lane = Lane.valueOf(string("lane")!!),
-            pinned = long("pinned") != 0L, createdAt = long("created")
+            pinned = long("pinned") != 0L, createdAt = long("created"),
+            done = long("done") != 0L, missing = string("blob")?.let { !File(directory, it).isFile } ?: false
         )
     }
 
@@ -74,9 +78,12 @@ internal class QueueStore(
             if (it.moveToFirst()) it.getString(0) else null
         }
 
+    @Synchronized
+    override fun remaining(): Int = CAPACITY -
+        readableDatabase.compileStatement("SELECT count(*) FROM drops").use { it.simpleQueryForLong() }.toInt()
+
     private fun insert(item: DropItem, blob: String? = null) {
-        val count = readableDatabase.compileStatement("SELECT count(*) FROM drops").use { it.simpleQueryForLong() }
-        if (count >= 256) throw IOException("Queue full")
+        if (remaining() <= 0) throw IOException("Queue full")
         val values = ContentValues().apply {
             put("id", item.id)
             put("kind", item.kind.name)
@@ -130,13 +137,46 @@ internal class QueueStore(
     fun sendBack(id: String): DropItem {
         val source = query("id=? AND lane=?", arrayOf(id, Lane.INBOX.name)).singleOrNull()
             ?: throw IOException("Missing inbox item")
+        if (source.missing) throw IOException("Missing file")
         val item = source.copy(
             id = UUID.randomUUID().toString(), lane = Lane.OUTBOX,
-            pinned = false, createdAt = System.currentTimeMillis()
+            pinned = false, createdAt = System.currentTimeMillis(), done = false
         )
         insert(item, blobName(id))
-        publish()
+        if (!setDone(id)) publish()
         return item
+    }
+
+    /** Publishes and returns true only when the entry changes. */
+    private fun setDone(id: String): Boolean {
+        val values = ContentValues().apply { put("done", 1) }
+        if (writableDatabase.update("drops", values, "id=? AND done=0", arrayOf(id)) == 0) return false
+        publish()
+        return true
+    }
+
+    @Synchronized
+    fun markDone(id: String) {
+        setDone(id)
+    }
+
+    override fun delivered(id: String) = markDone(id)
+
+    /** Pinned entries and anything still waiting to be used or fetched stay. */
+    @Synchronized
+    fun clearFinished(lane: Lane) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (item in query("lane=? AND pinned=0", arrayOf(lane.name))) {
+                if (item.finished) db.delete("drops", "id=?", arrayOf(item.id))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        collectUnusedFiles()
+        publish()
     }
 
     @Synchronized
@@ -163,7 +203,7 @@ internal class QueueStore(
         val allowed = readableDatabase.rawQuery(
             "SELECT blob FROM drops WHERE id=? AND lane=?", arrayOf(id, Lane.OUTBOX.name)
         ).use { if (it.moveToFirst()) it.getString(0) else null } ?: return null
-        return File(directory, allowed).inputStream()
+        return File(directory, allowed).takeIf { it.isFile }?.inputStream()
     }
 
     @Synchronized
@@ -174,4 +214,6 @@ internal class QueueStore(
         publish()
         return true
     }
+
+    private companion object { const val CAPACITY = 256 }
 }

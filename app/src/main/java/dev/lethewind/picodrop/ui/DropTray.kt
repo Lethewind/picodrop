@@ -51,6 +51,7 @@ internal class DropTray(context: Context, private val actions: TrayActions) : Fr
     private val pairButton = context.pill("配对", Glyph.LAPTOP) { showPairing(true) }
     private val clearView = context.pill("清空", Glyph.TRASH, Tone.QUIET) {}.apply { tooltipText = "清空两个列表里没有置顶的内容" }
     private val clear = ConfirmPill(clearView, Glyph.TRASH).apply { action = actions::clear }
+    internal val filters = FilterBar(context, ::refilter) { actions.clearFinished(lane) }
     private val grid = CardGrid(context)
     private val more = context.pill("再显示一些") {
         shownLimit += PAGE
@@ -63,6 +64,7 @@ internal class DropTray(context: Context, private val actions: TrayActions) : Fr
         setLineSpacing(dp(5f), 1f)
     }
     private val emptyAction = context.pill("连接电脑", Glyph.LAPTOP, Tone.ACCENT) { showPairing(true) }
+    private val resetFilters = context.pill("清除筛选", Glyph.CLOSE) { filters.reset() }
     private val emptyArt = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER
         setImageDrawable(GlyphDrawable(Glyph.TRAY, Ink.PRIMARY, dp(34), dp(1.5f)))
@@ -96,6 +98,7 @@ internal class DropTray(context: Context, private val actions: TrayActions) : Fr
         main.orientation = LinearLayout.VERTICAL
         main.clipChildren = false
         main.addView(header(), LinearLayout.LayoutParams(-1, dp(52)))
+        main.addView(filters, LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(12) })
 
         scroll.apply {
             clipToPadding = false
@@ -117,6 +120,7 @@ internal class DropTray(context: Context, private val actions: TrayActions) : Fr
             addView(emptyTitle, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(18) })
             addView(emptyHint, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(10) })
             addView(emptyAction, LinearLayout.LayoutParams(-2, dp(48)).apply { topMargin = dp(16) })
+            addView(resetFilters, LinearLayout.LayoutParams(-2, dp(48)).apply { topMargin = dp(16) })
         }
         main.addView(FrameLayout(context).apply {
             clipChildren = false
@@ -266,6 +270,10 @@ internal class DropTray(context: Context, private val actions: TrayActions) : Fr
     private fun select(next: Lane) {
         if (lane == next) return
         lane = next
+        refilter()
+    }
+
+    private fun refilter() {
         shownLimit = PAGE
         renderItems()
         scroll.scrollTo(0, 0)
@@ -279,7 +287,13 @@ internal class DropTray(context: Context, private val actions: TrayActions) : Fr
         val loose = state.items.count { !it.pinned }
         clear.update("清空", "确认清空 $loose 项", loose > 0)
 
-        val current = (if (lane == Lane.INBOX) inbox else outbox)
+        val all = if (lane == Lane.INBOX) inbox else outbox
+        // An empty list starts over, so a forgotten filter never hides the next arrival.
+        if (all.isEmpty()) filters.reset(silent = true)
+        filters.visibility = if (all.isEmpty()) GONE else VISIBLE
+        filters.update(all.count { it.finished })
+        val query = filters.query
+        val current = all.filter { filters.shelf.holds(it) && it.matches(query) }
             .sortedWith(compareByDescending<DropItem> { it.pinned }.thenByDescending { it.createdAt })
         val visible = current.take(shownLimit)
         val ids = visible.mapTo(hashSetOf()) { it.id }
@@ -295,6 +309,15 @@ internal class DropTray(context: Context, private val actions: TrayActions) : Fr
         scroll.visibility = if (nothing) GONE else VISIBLE
         if (!nothing) return
         val compact = docked == false
+        val filtered = all.isNotEmpty()
+        resetFilters.visibility = if (filtered) VISIBLE else GONE
+        if (filtered) {
+            emptyArt.visibility = if (compact) GONE else VISIBLE
+            emptyAction.visibility = GONE
+            emptyTitle.show("没有符合条件的内容")
+            emptyHint.show("换个类型或关键词试试")
+            return
+        }
         emptyArt.visibility = if (compact && lane == Lane.INBOX) GONE else VISIBLE
         emptyTitle.show(if (lane == Lane.INBOX) "托盘还空着" else "没有等电脑取回的内容")
         emptyHint.show(if (lane == Lane.INBOX) "从电脑发来的文字、链接和文件会出现在这里\n也可以把内容直接拖进这个窗口，发到电脑"

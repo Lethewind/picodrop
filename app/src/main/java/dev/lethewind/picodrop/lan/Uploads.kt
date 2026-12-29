@@ -68,6 +68,8 @@ internal class Uploads(
         val mime = if (metadata.isNull("mime")) BINARY else metadata.string("mime").ifBlank { BINARY }
         if (mime.length > 255 || mime.any { it.isISOControl() }) fail(400, "Invalid media type")
         if (pending.size >= 4) fail(429, "Too many uploads")
+        // Refuse up front: a batch should not send whole files that have no slot to land in.
+        if (queue.remaining() <= pending.size) fail(507, "Tray full")
         val reserved = pending.values.sumOf { it.size - it.offset }
         // Budget temporary uploads against free space while keeping other apps' caches intact.
         @SuppressLint("UsableSpace")

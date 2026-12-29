@@ -97,6 +97,16 @@
   const cleanCode = (value) => value.normalize('NFKC').replace(/[^0-9]/g, '').slice(0, 6);
   const baseName = (name) => name.split(/[\\/]/).pop() || '未命名文件';
 
+  /** The name offered to the browser: no paths, hidden files, reserved names or direction tricks. */
+  function safeName(name) {
+    const clean = String(name)
+      .replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
+      .replace(/[<>:"/\\|?*]/g, '_')
+      .replace(/^[. ]+|[. ]+$/g, '');
+    if (!clean) return '未命名文件';
+    return /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(clean) ? `_${clean}` : clean;
+  }
+
   /** A lone absolute HTTP(S) address is a url; everything else is text, kept verbatim. */
   function classify(raw) {
     const text = raw.trim();
@@ -128,10 +138,15 @@
   }
 
   // Unlike setTimeout, a message port is not throttled to once a second in background tabs.
+  // An upload and a download can both be waiting, so each message wakes exactly one of them.
   let channel;
+  const resting = [];
   const breathe = () => new Promise((resolve) => {
-    channel ||= new MessageChannel();
-    channel.port1.onmessage = resolve;
+    if (!channel) {
+      channel = new MessageChannel();
+      channel.port1.onmessage = () => resting.shift()();
+    }
+    resting.push(resolve);
     channel.port2.postMessage(0);
   });
 
@@ -145,7 +160,7 @@
   // ---------------------------------------------------------------- Protocol
 
   class SendError extends Error {
-    /** code: network | aborted | http | protocol | file | unsure */
+    /** code: network | aborted | http | protocol | file | unsure | digest */
     constructor(code, { status = 0, detail = '', offset, again = false } = {}) {
       super(code);
       Object.assign(this, { code, status, detail, offset, again });
@@ -157,12 +172,14 @@
       case 'network': return '连接中断，没有发完';
       case 'file': return '读不到这个文件，可能已被移动或修改，请重新选择';
       case 'unsure': return '没收到确认，可能已经送达。请先在头显里看一眼，再决定是否重发';
+      case 'digest': return '校验不一致，没有保存，请重新下载';
       case 'protocol': return '接收端的回应无法识别，请确认两端版本一致';
     }
     switch (error.status) {
       case 413: return '超过接收端允许的大小';
       case 422: return '校验不一致，接收端已丢弃，请重新发送';
-      case 507: return '接收端空间不足';
+      case 507: return error.detail === 'Tray full'
+        ? '头显托盘已满，请先在头显里清理，再重试' : '接收端空间不足';
       case 502: case 503: case 504: return '接收端暂时不可用，请确认头显里的 PicoDrop 已打开';
     }
     return `接收端没有接受（${error.status}）${error.detail ? `：${error.detail}` : ''}`;
@@ -172,8 +189,12 @@
    * Owns the bearer token and the queue. The token lives only in this closure:
    * it is never returned, stored, logged or placed in a URL.
    */
-  function createSender({ fetch, onChange = () => {}, onSession = () => {}, backoff = 800 }) {
+  function createSender({
+    fetch, onChange = () => {}, onSession = () => {}, onOutbox = () => {}, save = () => {}, backoff = 800
+  }) {
     const items = [];
+    const outbox = new Map(); // what the headset offers, by id
+    let downloading = false;
     const busy = { file: false, message: false };
     let session = null;
     let nextKey = 1;
@@ -243,6 +264,7 @@
       if (!old) return;
       session = null;
       for (const run of old.runs) run.abort();
+      outbox.clear();
       onSession({ paired: false, reason });
     }
 
@@ -461,12 +483,149 @@
       }
     }
 
-    return { items, info, pair, forget: () => endSession('forgotten'), addFile, addText, retry, remove };
+    // ---- headset to browser
+
+    /** Keeps the state of known entries. A revoked token ends the session here at the latest. */
+    async function refreshOutbox() {
+      const mine = session;
+      if (!mine) return;
+      let reply;
+      try {
+        reply = await request('GET', '/v1/outbox', { token: mine.token });
+      } catch (error) {
+        if (error.status === 401 && session === mine) endSession('expired');
+        throw error;
+      }
+      if (session !== mine) return;
+      if (!Array.isArray(reply.items)) throw new SendError('protocol');
+      const seen = new Set();
+      for (const raw of reply.items) {
+        const entry = readEntry(raw);
+        if (!entry) continue;
+        seen.add(entry.id);
+        if (!outbox.has(entry.id)) outbox.set(entry.id, entry);
+      }
+      for (const [id, entry] of outbox) if (!seen.has(id) && entry.state !== 'loading') outbox.delete(id);
+      onOutbox();
+    }
+
+    function readEntry(raw) {
+      if (!raw || typeof raw.id !== 'string' || !/^[\w~-][\w.~-]*$/.test(raw.id)) return null;
+      const shared = { id: raw.id, kind: String(raw.kind), createdAt: Number(raw.createdAt) || 0, state: 'idle', note: '', received: 0 };
+      if (typeof raw.text === 'string') return { ...shared, text: raw.text, name: raw.text.trim().slice(0, 200).replace(/\s+/g, ' ') };
+      if (typeof raw.name !== 'string' || !/^[0-9a-f]{64}$/.test(raw.sha256) || !isOffset(raw.size, Number.MAX_SAFE_INTEGER)) return null;
+      return { ...shared, name: raw.name, size: raw.size, sha256: raw.sha256 };
+    }
+
+    function download(entry) {
+      if (!session || !entry.sha256 || entry.state === 'queued' || entry.state === 'loading') return;
+      Object.assign(entry, { state: 'queued', note: '', received: 0 });
+      onOutbox();
+      pumpDownloads();
+    }
+
+    function cancelDownload(entry) {
+      if (entry.run) entry.run.abort();
+      else if (entry.state === 'queued') entry.state = 'idle';
+      onOutbox();
+    }
+
+    async function pumpDownloads() {
+      if (downloading || !session) return;
+      const entry = Array.from(outbox.values()).find((one) => one.state === 'queued');
+      if (!entry) return;
+      const mine = session;
+      const run = new AbortController();
+      downloading = true;
+      mine.runs.add(run);
+      Object.assign(entry, { run, state: 'loading' });
+      onOutbox();
+      try {
+        save(await fetchFile(entry, mine, run.signal), safeName(entry.name));
+        entry.state = 'done';
+      } catch (raw) {
+        const error = raw instanceof SendError ? raw : new SendError('protocol');
+        if (error.status === 401 && session === mine) endSession('expired');
+        if (error.code === 'aborted') entry.state = 'idle';
+        else Object.assign(entry, { state: 'failed', note: explainDownload(error) });
+        // Revoking cuts the stream short, which looks like a network fault. Asking again tells them apart.
+        if (error.code === 'network' || error.status === 404) refreshOutbox().catch(() => {});
+      } finally {
+        mine.runs.delete(run);
+        entry.run = null;
+        downloading = false;
+        onOutbox();
+        pumpDownloads();
+      }
+    }
+
+    /** The token travels in a header, so the bytes come through fetch rather than a plain link. */
+    async function fetchFile(entry, mine, signal) {
+      const stop = new AbortController();
+      const relay = () => stop.abort();
+      signal.addEventListener('abort', relay, { once: true });
+      let timer;
+      const alive = () => { clearTimeout(timer); timer = setTimeout(relay, 30000); };
+      const hasher = new Sha256();
+      const parts = [];
+      let batch = [];
+      let held = 0;
+      try {
+        if (signal.aborted) throw new SendError('aborted');
+        alive();
+        const response = await fetch(`/v1/outbox/${encodeURIComponent(entry.id)}`, {
+          method: 'GET', headers: { Authorization: `Bearer ${mine.token}` }, signal: stop.signal,
+          cache: 'no-store', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer'
+        });
+        if (!response.ok) throw new SendError('http', { status: response.status });
+        const reader = response.body.getReader();
+        for (;;) {
+          alive();
+          const { done, value } = await reader.read();
+          if (done) break;
+          entry.received += value.length;
+          if (entry.received > entry.size) throw new SendError('protocol');
+          hasher.update(value);
+          batch.push(value);
+          held += value.length;
+          if (held >= CHUNK) {
+            // Blobs can leave the script heap, so a long video does not have to fit in it.
+            parts.push(new Blob(batch));
+            batch = [];
+            held = 0;
+            await breathe();
+          }
+          onOutbox();
+        }
+      } catch (error) {
+        stop.abort();
+        if (signal.aborted) throw new SendError('aborted');
+        throw error instanceof SendError ? error : new SendError('network');
+      } finally {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', relay);
+      }
+      if (entry.received !== entry.size) throw new SendError('network');
+      if (hasher.hex() !== entry.sha256) throw new SendError('digest');
+      return new Blob([...parts, ...batch], { type: 'application/octet-stream' });
+    }
+
+    function explainDownload(error) {
+      if (error.code === 'network') return '连接中断，没有下完，请重新下载';
+      if (error.status === 404) return '头显里已经没有这个文件了';
+      if (error.status === 409) return '另一台设备正在取回这个文件，请稍后再试';
+      return explain(error);
+    }
+
+    return {
+      outbox, refreshOutbox, download, cancelDownload,
+      items, info, pair, forget: () => endSession('forgotten'), addFile, addText, retry, remove
+    };
   }
 
   // Command-line checks load the logic without a page. Browsers never take this branch.
   if (typeof document === 'undefined') {
-    module.exports = { Sha256, classify, cleanCode, readDrop, createSender, CHUNK };
+    module.exports = { Sha256, classify, cleanCode, safeName, readDrop, createSender, explain, CHUNK };
     return;
   }
 
@@ -482,6 +641,9 @@
   let mode = '';
   let pairing = false;
   let paired = false;
+  const offers = new Map();
+  let outboxTimer = 0;
+  let asking = false;
 
   const sender = createSender({
     fetch: (...args) => window.fetch(...args),
@@ -489,6 +651,10 @@
       if (!dirty.size) setTimeout(paint, 60);
       dirty.add(item);
     },
+    onOutbox() {
+      if (!outboxTimer) outboxTimer = setTimeout(paintOutbox, 60);
+    },
+    save: saveFile,
     onSession
   });
 
@@ -520,6 +686,7 @@
       }
     }
     $('pair-help').textContent = codeSource();
+    syncOutbox();
   }
 
   function showCode() {
@@ -577,6 +744,8 @@
     }
     for (const item of sender.items) dirty.add(item);
     paint();
+    if (now && !mode) connect();
+    else syncOutbox();
   }
 
   codeInput.addEventListener('input', (event) => {
@@ -789,7 +958,19 @@
     $('queue').hidden = !sender.items.length;
     $('retry-all').hidden = count('failed') < 2;
     $('clear-done').hidden = !count('done');
+    $('cancel-all').hidden = count('waiting', 'sending') < 2;
+    paintTotal();
     $('keep-open').hidden = !count('sending', 'finishing');
+  }
+
+  /** One line for the whole batch, once there is more than one file to add up. */
+  function paintTotal() {
+    const files = sender.items.filter((item) => item.lane === 'file');
+    const size = files.reduce((sum, item) => sum + item.size, 0);
+    const sent = files.reduce((sum, item) => sum + (item.state === 'done' ? item.size : item.sent), 0);
+    const done = files.filter((item) => item.state === 'done').length;
+    $('total').hidden = files.length < 2;
+    $('total').textContent = `${files.length} 个文件，已送达 ${done} 个，${formatSize(sent)} / ${formatSize(size)}`;
   }
 
   function paintRow(item, row) {
@@ -821,13 +1002,157 @@
     sender.items.filter((item) => item.state === 'failed').forEach(sender.retry);
     $('pick').focus({ preventScroll: true });
   });
+  $('cancel-all').addEventListener('click', () => {
+    sender.items.filter((item) => item.state === 'waiting' || item.state === 'sending').forEach(sender.remove);
+    say('已取消没有发完的内容');
+    $('pick').focus({ preventScroll: true });
+  });
   $('clear-done').addEventListener('click', () => {
     sender.items.filter((item) => item.state === 'done').forEach(sender.remove);
     $('pick').focus({ preventScroll: true });
   });
 
+  // ---- what the headset sends back
+
+  /** Only the headset itself offers returns; the relay token can upload and nothing else. */
+  function syncOutbox() {
+    const show = paired && mode === 'headset';
+    $('returns').hidden = !show;
+    paintOutbox();
+    if (show) askOutbox();
+  }
+
+  async function askOutbox() {
+    if (asking || !paired || mode !== 'headset') return;
+    asking = true;
+    try {
+      await sender.refreshOutbox();
+      $('returns-note').textContent = '';
+    } catch (error) {
+      if (paired) $('returns-note').textContent = error.code === 'network' ? '暂时连不上头显，会自动重试' : explain(error);
+    } finally {
+      asking = false;
+    }
+  }
+
+  setInterval(() => { if (!document.hidden) askOutbox(); }, 5000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) askOutbox(); });
+  $('refresh').addEventListener('click', askOutbox);
+
+  function saveFile(blob, name) {
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = name;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+  }
+
+  /** navigator.clipboard is missing on plain HTTP, so fall back to the older copy command. */
+  async function copyText(text) {
+    if (navigator.clipboard) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch { /* try the command below */ }
+    }
+    const before = document.activeElement;
+    const field = document.createElement('textarea');
+    field.className = 'sr';
+    field.readOnly = true;
+    field.value = text;
+    document.body.append(field);
+    field.select();
+    field.setSelectionRange(0, text.length);
+    const verbatim = (event) => {
+      event.preventDefault();
+      event.clipboardData.setData('text/plain', text);
+    };
+    document.addEventListener('copy', verbatim);
+    let copied = false;
+    try { copied = document.execCommand('copy'); } catch { /* reported by the caller */ }
+    document.removeEventListener('copy', verbatim);
+    field.remove();
+    if (before) before.focus({ preventScroll: true });
+    return copied;
+  }
+
+  function makeOffer(entry) {
+    const root = $('return-template').content.firstElementChild.cloneNode(true);
+    const part = (name) => root.querySelector(`.${name}`);
+    const row = { root, meta: part('meta'), bar: part('bar'), sent: part('sent'), act: part('act') };
+    const file = Boolean(entry.sha256);
+    const label = { kind: file ? 'file' : entry.kind, name: entry.name };
+    part('badge').textContent = badge(label);
+    part('kind').dataset.kind = tint(label);
+    part('title').textContent = entry.name;
+    part('name').title = entry.name;
+    row.bar.setAttribute('aria-label', `${entry.name} 的下载进度`);
+    row.act.addEventListener('click', async () => {
+      if (file) {
+        if (entry.state === 'queued' || entry.state === 'loading') sender.cancelDownload(entry);
+        else sender.download(entry);
+        return;
+      }
+      const copied = await copyText(entry.text);
+      entry.note = copied ? '已复制' : '浏览器不允许复制，请长按或选中文字手动复制';
+      say(entry.note);
+      paintOffer(entry, row);
+      setTimeout(() => { entry.note = ''; paintOffer(entry, row); }, copied ? 2000 : 6000);
+    });
+    offers.set(entry.id, row);
+    return row;
+  }
+
+  function paintOutbox() {
+    clearTimeout(outboxTimer);
+    outboxTimer = 0;
+    for (const [id, row] of offers) {
+      if (sender.outbox.has(id)) continue;
+      row.root.remove();
+      offers.delete(id);
+    }
+    const entries = Array.from(sender.outbox.values()).sort((a, b) => b.createdAt - a.createdAt);
+    entries.forEach((entry, index) => {
+      const row = offers.get(entry.id) || makeOffer(entry);
+      const place = $('return-items').children[index];
+      if (place !== row.root) $('return-items').insertBefore(row.root, place || null);
+      paintOffer(entry, row);
+    });
+    $('returns-empty').hidden = entries.length > 0;
+  }
+
+  function paintOffer(entry, row) {
+    const file = Boolean(entry.sha256);
+    const busy = entry.state === 'queued' || entry.state === 'loading';
+    const share = percent(entry.received, entry.size);
+    const changed = row.state !== entry.state;
+    row.state = entry.state;
+    row.root.dataset.state = entry.state;
+    row.bar.hidden = entry.state !== 'loading';
+    if (file) {
+      row.sent.style.transform = `scaleX(${share / 100})`;
+      row.bar.setAttribute('aria-valuenow', String(share));
+      row.meta.textContent = {
+        queued: '排队下载',
+        loading: `已下载 ${formatSize(entry.received)} / ${formatSize(entry.size)}，${share}%`,
+        done: `${formatSize(entry.size)}，校验一致，已交给浏览器保存`,
+        failed: entry.note
+      }[entry.state] || formatSize(entry.size);
+      row.act.textContent = busy ? '取消' : entry.state === 'failed' ? '重试' : entry.state === 'done' ? '再次下载' : '下载';
+    } else {
+      row.meta.textContent = entry.note || (entry.kind === 'url' ? '网址' : '文字');
+      row.act.textContent = '复制';
+    }
+    row.act.setAttribute('aria-label', `${row.act.textContent} ${entry.name}`);
+    if (changed && entry.state === 'done') say(`${entry.name} 已下载`);
+    if (changed && entry.state === 'failed') say(`${entry.name}：${entry.note}`);
+  }
+
   window.addEventListener('beforeunload', (event) => {
-    if (!sender.items.some((item) => ['waiting', 'sending', 'finishing'].includes(item.state))) return;
+    const moving = Array.from(sender.outbox.values()).some((entry) => entry.state === 'queued' || entry.state === 'loading');
+    if (!moving && !sender.items.some((item) => ['waiting', 'sending', 'finishing'].includes(item.state))) return;
     event.preventDefault();
     event.returnValue = ''; // older Safari and WebView
   });

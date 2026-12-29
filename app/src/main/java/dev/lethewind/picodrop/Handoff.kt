@@ -5,10 +5,14 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.core.content.FileProvider
 import androidx.core.net.toUri
 import java.io.File
+
+/** A short tray notice when the action needs feedback, and whether the content reached its destination. */
+internal data class Handled(val notice: String?, val done: Boolean)
 
 internal class Handoff(private val context: Context) {
     private val clipboard get() = context.getSystemService(ClipboardManager::class.java)
@@ -22,68 +26,79 @@ internal class Handoff(private val context: Context) {
         return item.text?.toString() ?: item.uri?.toString()
     }
 
-    /** Returns a short tray notice when the action needs feedback. */
-    fun open(item: DropItem, file: File?): String? {
+    fun open(item: DropItem, file: File?): Handled {
         item.biliVideo?.let { return play(it) }
         return when (item.kind) {
             Kind.TEXT -> {
                 copy(requireNotNull(item.text))
-                "已复制"
+                Handled("已复制", true)
             }
             Kind.URL -> {
                 val link = requireNotNull(item.text)
                 require(webLink(link))
-                if (openBrowser(link)) null else "无法打开链接，请检查浏览器"
+                if (openBrowser(link)) Handled(null, true) else Handled("无法打开链接，请检查浏览器", false)
             }
-            else -> openDocument(item, requireNotNull(file))
+            else -> if (file == null) Handled("文件已失效，可以点“清理已完成”移除", false) else openDocument(item, file)
         }
     }
 
-    private fun play(video: BiliVideo): String? {
+    private fun play(video: BiliVideo): Handled {
         val link = Uri.Builder().scheme("bilispace").authority("play")
         video.bvid?.let { link.appendQueryParameter("bvid", it) }
         val uri = link.appendQueryParameter("url", video.url).build()
-        if (launchPreferred("dev.lethewind.bilispace", Intent(Intent.ACTION_VIEW, uri))) return null
-        if (openBrowser(video.url)) return "BiliSpace 暂不可用，已用浏览器打开"
+        val app = Partner.BILISPACE
+        if (launchPreferred(app, Intent(Intent.ACTION_VIEW, uri))) return Handled(null, true)
+        val reason = if (installed(app)) "${app.label} 暂时打不开" else "未安装 ${app.label}"
+        if (openBrowser(video.url)) return Handled("$reason，已用浏览器打开", true)
         copy(video.url)
-        return "BiliSpace 和浏览器暂不可用，已复制链接"
+        return Handled("$reason，浏览器也不可用，已复制链接", true)
     }
 
     private fun openBrowser(url: String) = launch(
         Intent(Intent.ACTION_VIEW, url.toUri().normalizeScheme()).addCategory(Intent.CATEGORY_BROWSABLE)
     )
 
-    private fun openDocument(item: DropItem, file: File): String? {
+    private fun openDocument(item: DropItem, file: File): Handled {
         val format = item.readingFormat
-        // Older tray records can carry a generic MIME even for a named MP4.
-        val videoType = when (item.kind) {
-            Kind.VIDEO, Kind.FILE -> videoMime(item.name.substringAfterLast('.', ""))
-                ?: item.mime.takeIf { it.startsWith("video/") }
-            else -> null
-        }
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file, item.name)
         val view = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, format?.mime ?: videoType ?: item.mime)
+            setDataAndType(uri, format?.mime ?: item.videoType ?: item.mime)
             clipData = ClipData.newRawUri(item.name, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        if (format != null) {
+        val app = item.partner
+        val views = mutableListOf(view)
+        if (format?.linkKind != null) {
             val link = Uri.Builder().scheme("omniread").authority("open")
                 .appendQueryParameter("uri", uri.toString())
                 .appendQueryParameter("title", item.name)
                 .appendQueryParameter("kind", format.linkKind)
                 .build()
             // setData clears the file MIME for scheme matching but keeps ClipData and its read grant.
-            if (launchPreferred("dev.lethewind.omniread", Intent(view).setData(link), view)) return null
-        } else if (videoType != null && launchPreferred("dev.lethewind.vibewindow", view)) {
-            return null
+            views.add(0, Intent(view).setData(link))
         }
-        if (!launch(Intent.createChooser(view, "打开方式"))) return "没有可用的应用打开此文件"
-        return if (format != null) "OmniRead 暂不可用，请选择其他应用打开" else null
+        if (app != null && launchPreferred(app, *views.toTypedArray())) return Handled(null, true)
+        if (!launch(Intent.createChooser(view, "打开方式"))) return Handled("没有可用的应用打开此文件", false)
+        // The chooser can still be dismissed, so a recommended file is not counted as opened.
+        return when {
+            app == null -> Handled(null, true)
+            installed(app) -> Handled("当前的 ${app.label} 不能接收此文件，请选择其他应用", false)
+            else -> Handled("未安装 ${app.label}，请选择其他应用打开", false)
+        }
     }
 
-    private fun launchPreferred(preferred: String, vararg views: Intent): Boolean {
-        for (target in listOf(preferred, "$preferred.compat3d")) {
+    private fun packages(app: Partner) = listOf(app.packageName, "${app.packageName}.compat3d")
+
+    private fun installed(app: Partner) = packages(app).any {
+        try {
+            context.packageManager.getApplicationInfo(it, 0).enabled
+        } catch (_: PackageManager.NameNotFoundException) {
+            false
+        }
+    }
+
+    private fun launchPreferred(app: Partner, vararg views: Intent): Boolean {
+        for (target in packages(app)) {
             for (view in views) {
                 val intent = Intent(view).setPackage(target)
                 if (intent.resolveActivity(context.packageManager) != null && launch(intent)) return true

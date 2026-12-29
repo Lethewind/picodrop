@@ -18,8 +18,13 @@ data class DropItem(
     val sha256: String? = null,
     val lane: Lane = Lane.INBOX,
     val pinned: Boolean = false,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    /** Opened, copied or sent back in the inbox; fully downloaded at least once in the outbox. */
+    val done: Boolean = false,
+    /** The stored bytes are gone, so the entry can only be removed. */
+    val missing: Boolean = false
 ) {
+    internal val finished get() = !pinned && (done || missing)
     internal val biliVideo by lazy {
         if (kind == Kind.TEXT || kind == Kind.URL) text?.let(BiliVideo::parse) else null
     }
@@ -50,6 +55,7 @@ interface TrayActions {
     fun copy(item: DropItem)
     fun pin(item: DropItem)
     fun clear()
+    fun clearFinished(lane: Lane)
     fun sendBack(item: DropItem)
     fun sendText(text: String)
     fun sendClipboard()
@@ -64,6 +70,9 @@ interface DropQueue {
     fun outbox(): List<DropItem>
     fun openOutbox(id: String): InputStream?
     fun acknowledge(id: String): Boolean
+    /** Every byte went out. The entry stays until it is acknowledged or cleared. */
+    fun delivered(id: String) = Unit
+    fun remaining(): Int = Int.MAX_VALUE
 }
 
 interface Relay : AutoCloseable {

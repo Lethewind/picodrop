@@ -66,7 +66,9 @@ internal class DropWindow(context: Context) : FrameLayout(context), TrayActions 
             val file = fileFor(item.id)
             post {
                 try {
-                    handoff.open(item, file)?.let(station::notice)
+                    val result = handoff.open(item, file)
+                    result.notice?.let(station::notice)
+                    if (result.done) markDone(item)
                 } catch (_: Exception) {
                     station.notice("无法打开此内容，请检查可用应用")
                 }
@@ -78,13 +80,20 @@ internal class DropWindow(context: Context) : FrameLayout(context), TrayActions 
         try {
             handoff.copy(item.text ?: item.name)
             station.notice("已复制")
+            // Copying a file card only takes its name.
+            if (item.text != null) markDone(item)
         } catch (_: RuntimeException) {
             station.notice("无法写入剪贴板")
         }
     }
 
+    private fun markDone(item: DropItem) {
+        if (item.lane == Lane.INBOX && !item.done) station.edit { markDone(item.id) }
+    }
+
     override fun pin(item: DropItem) = station.edit { pin(item.id) }
     override fun clear() = station.edit("已清空未置顶内容") { clear() }
+    override fun clearFinished(lane: Lane) = station.edit("已清理") { clearFinished(lane) }
     override fun sendBack(item: DropItem) = station.edit("已加入回传队列") { sendBack(item.id) }
 
     override fun sendText(text: String) {

@@ -141,7 +141,7 @@ class LanRelay internal constructor(
             target.startsWith("/v1/uploads/") -> response.json(uploads.handle(owner, request))
             target == "/v1/outbox" && request.method == "GET" -> {
                 val items = JSONArray()
-                for (item in queue.outbox()) items.put(item.metadata())
+                for (item in queue.outbox()) if (!item.missing) items.put(item.metadata())
                 response.json(JSONObject().put("items", items))
             }
             target.startsWith("/v1/outbox/") -> outbox(owner, request, response)
@@ -170,6 +170,7 @@ class LanRelay internal constructor(
             else -> fail(400, "Invalid message kind")
         }
         checkAccess(owner)
+        if (queue.remaining() <= 0) fail(507, "Tray full")
         return JSONObject().put("id", queue.receiveText(kind, text).id)
     }
 
@@ -194,11 +195,12 @@ class LanRelay internal constructor(
             input.use {
                 val transfer = Transfer(id, item.name, 0, item.size, Lane.OUTBOX)
                 onProgress(id, transfer)
-                response.stream(it, BINARY, item.size) { bytes ->
+                response.stream(it, BINARY, item.size, item.name) { bytes ->
                     checkAccess(owner)
                     onProgress(id, transfer.copy(bytes = bytes))
                 }
             }
+            queue.delivered(id)
         } finally {
             onProgress(id, null)
             downloads.remove(id)

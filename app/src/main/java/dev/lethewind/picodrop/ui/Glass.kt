@@ -386,6 +386,7 @@ internal enum class Glyph(val filled: Boolean = false, val trace: Path.() -> Uni
         moveTo(9.4f, 9.4f); lineTo(14.6f, 14.6f); moveTo(14.6f, 9.4f); lineTo(9.4f, 14.6f)
     }),
     CLOSE(trace = { moveTo(6f, 6f); lineTo(18f, 18f); moveTo(18f, 6f); lineTo(6f, 18f) }),
+    SEARCH(trace = { addCircle(10.5f, 10.5f, 6.5f, Path.Direction.CW); moveTo(15.4f, 15.4f); lineTo(20.5f, 20.5f) }),
     DOWN(trace = { moveTo(12f, 4.5f); lineTo(12f, 19f); moveTo(6f, 13f); lineTo(12f, 19f); lineTo(18f, 13f) }),
     UP(trace = { moveTo(12f, 19.5f); lineTo(12f, 5f); moveTo(6f, 11f); lineTo(12f, 5f); lineTo(18f, 11f) }),
     LAPTOP(trace = {

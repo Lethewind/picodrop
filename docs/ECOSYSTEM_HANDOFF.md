@@ -1,4 +1,4 @@
-# PicoDrop 1.2 四应用联动契约
+# PicoDrop 1.3 四应用联动契约
 
 PicoDrop 根据托盘条目显示主操作。用户点按卡片或主操作时才启动目标应用。复制图标始终复制原文或原文件名。联动只使用 Android 本地 Intent，局域网传输和回传箱沿用 [PicoDrop v1 协议](../PROTOCOL.md)。
 
@@ -6,10 +6,10 @@ PicoDrop 根据托盘条目显示主操作。用户点按卡片或主操作时�
 
 | 应用 | spatial | compat3d | 本契约中的角色 |
 | --- | --- | --- | --- |
-| PicoDrop 1.2 | `dev.lethewind.picodrop` | `dev.lethewind.picodrop.compat3d` | 发送端，提供托盘与 `content://` 文件 |
+| PicoDrop 1.3 | `dev.lethewind.picodrop` | `dev.lethewind.picodrop.compat3d` | 发送端，提供托盘与 `content://` 文件 |
 | OmniRead 1.2 | `dev.lethewind.omniread` | `dev.lethewind.omniread.compat3d` | 研读，接收 `omniread://open` 或文件 |
 | BiliSpace 1.3 | `dev.lethewind.bilispace` | `dev.lethewind.bilispace.compat3d` | 开播，接收 `bilispace://play` |
-| VibeWindow | `dev.lethewind.vibewindow` | `dev.lethewind.vibewindow.compat3d` | 播放本地视频，接收文件 |
+| VibeWindow | `dev.lethewind.vibewindow` | `dev.lethewind.vibewindow.compat3d` | 打开本地视频和照片，接收文件 |
 
 PicoDrop 的两个变体都在清单的 `<queries>` 中列出六个接收包。发送端为每次定向调用创建 `ACTION_VIEW`，用 `setPackage` 指定包名，通过 `PackageManager` 解析该 Intent。顺序为 spatial 的所有适用入口，再到 compat3d 的所有适用入口。解析失败、启动时入口消失或权限受限时继续下一项，首次成功即结束。自定义 scheme 仅发给指定包。
 
@@ -17,13 +17,18 @@ PicoDrop 的两个变体都在清单的 `<queries>` 中列出六个接收包。�
 
 ## PicoDrop → OmniRead
 
-「用 OmniRead 研读」按文件后缀识别，忽略大小写。每个包先尝试 DeepLink，再尝试 `content://` 和 MIME 组成的 `ACTION_VIEW`。ZIP 在队列和回传协议中仍用 `file`，打开旧条目时也按文件名确定 MIME。
+「在 OmniRead 打开」按文件后缀识别，忽略大小写。每个包先尝试 DeepLink，再尝试 `content://` 和 MIME 组成的 `ACTION_VIEW`。ZIP 在队列和回传协议中仍用 `file`，打开旧条目时也按文件名确定 MIME。
 
 | 文件 | MIME | DeepLink 的 kind |
 | --- | --- | --- |
 | .pdf | `application/pdf` | `pdf` |
 | .cbz | `application/vnd.comicbook+zip` | `comic` |
 | .zip | `application/zip` | `comic` |
+| .epub | `application/epub+zip` | 不使用 DeepLink |
+| .cbr | `application/vnd.comicbook-rar` | 不使用 DeepLink |
+| .cb7 | `application/x-cb7` | 不使用 DeepLink |
+
+EPUB、CBR、CB7 只按 MIME 解析，接收端声明对应类型后即可直达。OmniRead 1.2.1 尚未声明，此时提示后转到系统选择器。
 
 ```text
 omniread://open?uri=<encodedContentUri>&title=<encodedTitle>&kind=<pdf|comic>
@@ -33,7 +38,7 @@ omniread://open?uri=<encodedContentUri>&title=<encodedTitle>&kind=<pdf|comic>
 
 ## PicoDrop → BiliSpace
 
-「用 BiliSpace 开播」识别 `text` 和 `url` 的完整正文。可有中英文分享文案、括号和句末标点。域名可带 HTTP(S) 前缀。BV 前缀区分大小写，后接恰好十位 ASCII 字母或数字，保留原始大小写。
+「在 BiliSpace 打开」识别 `text` 和 `url` 的完整正文。可有中英文分享文案、括号和句末标点。域名可带 HTTP(S) 前缀。BV 前缀区分大小写，后接恰好十位 ASCII 字母或数字，保留原始大小写。
 
 | 输入 | 规范 URL | 传入参数 |
 | --- | --- | --- |
@@ -49,7 +54,9 @@ bilispace://play?url=https%3A%2F%2Fb23.tv%2FaB3dE9x
 
 ## PicoDrop → VibeWindow
 
-本地视频走 `ACTION_VIEW`，将 `content://` 和实际的 `video/*` MIME 一起传递。MP4、M4V 对应 `video/mp4`，MKV 对应 `video/x-matroska`，MOV 对应 `video/quicktime`，WebM 对应 `video/webm`。两个包均不可用时由系统选择器打开。图片、安装包和其他普通文件直接进入系统选择器。
+本地视频走 `ACTION_VIEW`，将 `content://` 和实际的 `video/*` MIME 一起传递。MP4、M4V 对应 `video/mp4`，MKV 对应 `video/x-matroska`，MOV 对应 `video/quicktime`，WebM 对应 `video/webm`。JPEG、PNG、WebP、HEIC、HEIF、AVIF 照片同样按实际的 `image/*` MIME 定向发送。VibeWindow 1.3.1 只声明了 `video/*`，接收端补充图片类型后即可直达。
+
+两个包均不可用时，按「未安装」或「不能接收此文件」分别提示，再由系统选择器打开。其他图片、安装包和普通文件直接进入系统选择器。
 
 ## 文件 Uri 与权限
 

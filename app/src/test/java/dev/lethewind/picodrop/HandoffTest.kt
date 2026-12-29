@@ -100,7 +100,7 @@ class HandoffTest {
         val names = mapOf("笔记 A+B & #1%.PDF" to "pdf", "上卷.cbz" to "comic", "下卷.Zip" to "comic")
         for ((name, kind) in names) {
             val (item, file) = document(name)
-            assertNull(handoff.open(item, file))
+            assertNull(handoff.open(item, file).notice)
             val intent = shadowOf(app).nextStartedActivity
             assertEquals(Intent.ACTION_VIEW, intent.action)
             assertEquals(READER, intent.`package`)
@@ -125,7 +125,7 @@ class HandoffTest {
         )
         for ((name, mime) in types) {
             val (item, file) = document(name)
-            assertNull(handoff.open(item.copy(mime = "application/octet-stream"), file))
+            assertNull(handoff.open(item.copy(mime = "application/octet-stream"), file).notice)
             val intent = shadowOf(app).nextStartedActivity
             assertEquals(READER, intent.`package`)
             assertEquals(mime, intent.type)
@@ -138,7 +138,7 @@ class HandoffTest {
         register(READER, "content", mime = "image/*")
         register("$READER.compat3d", "omniread", "open")
         val (book, pages) = document("pages.cbz")
-        assertNull(handoff.open(book, pages))
+        assertNull(handoff.open(book, pages).notice)
         assertEquals("$READER.compat3d", shadowOf(app).nextStartedActivity.`package`)
     }
 
@@ -146,7 +146,7 @@ class HandoffTest {
         register(WINDOW, "content", mime = "video/*")
         register("$WINDOW.compat3d", "content", mime = "video/*")
         val (video, clip) = document("窗景 A+B.MP4")
-        assertNull(handoff.open(video.copy(mime = "application/octet-stream"), clip))
+        assertNull(handoff.open(video.copy(mime = "application/octet-stream"), clip).notice)
         val intent = shadowOf(app).nextStartedActivity
         assertEquals(WINDOW, intent.`package`)
         assertEquals(Intent.ACTION_VIEW, intent.action)
@@ -160,7 +160,7 @@ class HandoffTest {
         register(WINDOW, "content", mime = "image/*")
         register("$WINDOW.compat3d", "content", mime = "video/*")
         val (video, clip) = document("clip.mp4")
-        assertNull(handoff.open(video, clip))
+        assertNull(handoff.open(video, clip).notice)
         val intent = shadowOf(app).nextStartedActivity
         assertEquals("$WINDOW.compat3d", intent.`package`)
         assertEquals(Intent.ACTION_VIEW, intent.action)
@@ -179,7 +179,7 @@ class HandoffTest {
             }
         })
         val (video, clip) = document("clip.webm")
-        assertNull(restricted.open(video, clip))
+        assertNull(restricted.open(video, clip).notice)
         assertEquals(listOf(WINDOW, "$WINDOW.compat3d"), attempts.map { it.`package` })
         for (intent in attempts) {
             assertEquals("video/webm", intent.type)
@@ -190,7 +190,7 @@ class HandoffTest {
     @Test fun missingVideoReceiverUsesUnscopedReadOnlyChooser() {
         register("example.other", "content", mime = "video/*")
         val (video, clip) = document("clip.mp4")
-        assertNull(handoff.open(video, clip))
+        assertEquals(Handled("未安装 VibeWindow，请选择其他应用打开", false), handoff.open(video, clip))
         val chooser = shadowOf(app).nextStartedActivity
         assertEquals(Intent.ACTION_CHOOSER, chooser.action)
         val view = chooser.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)!!
@@ -204,7 +204,7 @@ class HandoffTest {
     @Test fun chooserUsesReadOnlyContentUriAndOriginalName() {
         register("example.other", "omniread", "open")
         val (item, file) = document("课本.pdf")
-        assertTrue(handoff.open(item, file)!!.contains("OmniRead"))
+        assertTrue(handoff.open(item, file).notice!!.contains("OmniRead"))
         val chooser = shadowOf(app).nextStartedActivity
         assertEquals(Intent.ACTION_CHOOSER, chooser.action)
         assertTrue(chooser.flags and Intent.FLAG_ACTIVITY_NEW_TASK != 0)
@@ -219,7 +219,7 @@ class HandoffTest {
         register(PLAYER, "bilispace", "play")
         register("$PLAYER.compat3d", "bilispace", "play")
         val text = "分享 b23.tv/abc123 也可以看 $BVID。"
-        assertNull(handoff.open(message(Kind.TEXT, text, Lane.INBOX), null))
+        assertNull(handoff.open(message(Kind.TEXT, text, Lane.INBOX), null).notice)
         val intent = shadowOf(app).nextStartedActivity
         assertEquals(PLAYER, intent.`package`)
         assertEquals(Intent.ACTION_VIEW, intent.action)
@@ -233,7 +233,7 @@ class HandoffTest {
         register(PLAYER, "bilispace", "other")
         register("$PLAYER.compat3d", "bilispace", "play")
         val message = message(Kind.URL, "https://b23.tv/Ab3Yu?share=copy", Lane.INBOX)
-        assertNull(handoff.open(message, null))
+        assertNull(handoff.open(message, null).notice)
         val intent = shadowOf(app).nextStartedActivity
         assertEquals("$PLAYER.compat3d", intent.`package`)
         assertEquals("bilispace://play?url=https%3A%2F%2Fb23.tv%2FAb3Yu", intent.dataString)
@@ -242,7 +242,7 @@ class HandoffTest {
     @Test fun missingPlayerOpensCanonicalBrowserUrlWithNotice() {
         register("example.other", "bilispace", "play")
         val url = "https://m.bilibili.com/video/$BVID?p=2"
-        val notice = handoff.open(message(Kind.URL, url, Lane.INBOX), null)
+        val notice = handoff.open(message(Kind.URL, url, Lane.INBOX), null).notice
         assertTrue(notice!!.contains("浏览器"))
         val intent = shadowOf(app).nextStartedActivity
         assertEquals(Intent.ACTION_VIEW, intent.action)
@@ -261,10 +261,59 @@ class HandoffTest {
                 throw ActivityNotFoundException()
             }
         })
-        val notice = restricted.open(message(Kind.TEXT, "分享 b23.tv/abc123！", Lane.INBOX), null)
+        val notice = restricted.open(message(Kind.TEXT, "分享 b23.tv/abc123！", Lane.INBOX), null).notice
         assertEquals(listOf(PLAYER, null), attempts)
         assertTrue(notice!!.contains("已复制"))
         assertEquals("https://b23.tv/abc123", handoff.readText())
+    }
+
+    @Test fun everyRecommendationFollowsTheContent() {
+        fun named(name: String) = document(name).first.partner
+        for (name in listOf("a.PDF", "a.cbz", "a.zip", "a.epub", "a.cbr", "a.CB7")) assertEquals(name, Partner.OMNIREAD, named(name))
+        for (name in listOf("a.mp4", "a.MKV", "a.webm", "a.jpg", "a.png", "a.heic")) assertEquals(name, Partner.VIBEWINDOW, named(name))
+        for (name in listOf("a.gif", "a.apk", "a.bin", "BV1aB2c3D4e5.txt")) assertNull(name, named(name))
+        fun said(text: String) = message(if (webLink(text)) Kind.URL else Kind.TEXT, text, Lane.INBOX).partner
+        for (text in listOf(BVID, "看 https://b23.tv/Ab3Yu", "https://www.bilibili.com/video/$BVID?p=2")) {
+            assertEquals(text, Partner.BILISPACE, said(text))
+        }
+        // BiliSpace only plays videos, so other pages of the site stay with the browser.
+        for (text in listOf("https://www.bilibili.com/", "https://example.test/video/$BVID", "普通文字")) assertNull(text, said(text))
+    }
+
+    @Test fun bookFormatsWithoutADeepLinkNeedAReaderThatAcceptsTheirMime() {
+        register(READER, "omniread", "open")
+        val (book, pages) = document("小说.epub")
+        assertEquals("application/epub+zip", book.mime)
+        assertEquals(Handled("当前的 OmniRead 不能接收此文件，请选择其他应用", false), handoff.open(book, pages))
+        assertEquals(Intent.ACTION_CHOOSER, shadowOf(app).nextStartedActivity.action)
+        register(READER, "content", mime = "application/epub+zip")
+        assertEquals(Handled(null, true), handoff.open(book, pages))
+        val intent = shadowOf(app).nextStartedActivity
+        assertEquals(READER, intent.`package`)
+        assertEquals("application/epub+zip", intent.type)
+        assertReadGrant(intent, intent.data!!, book.name)
+        assertNull(shadowOf(app).nextStartedActivity)
+    }
+
+    @Test fun photosReachVibeWindowOnlyWhenItAcceptsThem() {
+        register(WINDOW, "content", mime = "video/*")
+        val (photo, pixels) = document("湖面.png")
+        assertEquals(Handled("当前的 VibeWindow 不能接收此文件，请选择其他应用", false), handoff.open(photo, pixels))
+        assertEquals(Intent.ACTION_CHOOSER, shadowOf(app).nextStartedActivity.action)
+        register("$WINDOW.compat3d", "content", mime = "image/*")
+        assertEquals(Handled(null, true), handoff.open(photo, pixels))
+        val intent = shadowOf(app).nextStartedActivity
+        assertEquals("$WINDOW.compat3d", intent.`package`)
+        assertEquals("image/png", intent.type)
+        assertReadGrant(intent, intent.data!!, photo.name)
+        assertNull(shadowOf(app).nextStartedActivity)
+    }
+
+    @Test fun aLostFileExplainsItselfWithoutLaunchingAnything() {
+        val result = handoff.open(document("gone.pdf").first, null)
+        assertTrue(result.notice!!.contains("已失效"))
+        assertFalse(result.done)
+        assertNull(shadowOf(app).nextStartedActivity)
     }
 
     private companion object {
