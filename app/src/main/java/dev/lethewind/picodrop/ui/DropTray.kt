@@ -72,6 +72,12 @@ internal class DropTray(context: Context, private val actions: TrayActions) : Fr
     }
     private val empty = LinearLayout(context)
     private val transfers = TransferStrip(context)
+    private val repeatText = context.label(14f).apply {
+        ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+        accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
+    }
+    private val repeatBar = LinearLayout(context)
+    private val hideRepeat = Runnable { repeatBar.visibility = GONE }
     internal val composer = Composer(context, actions, ::notify)
     private val main = LinearLayout(context)
     private val scrim = View(context)
@@ -86,6 +92,7 @@ internal class DropTray(context: Context, private val actions: TrayActions) : Fr
         override fun run() {
             val now = clock()
             pairing.tick(now)
+            transfers.tick()
             if (now - lastAgeRefresh >= 30_000 || now < lastAgeRefresh) refreshAges(now)
             postDelayed(this, 1000 - Math.floorMod(now, 1000L))
         }
@@ -97,7 +104,7 @@ internal class DropTray(context: Context, private val actions: TrayActions) : Fr
         clipChildren = false
         main.orientation = LinearLayout.VERTICAL
         main.clipChildren = false
-        main.addView(header(), LinearLayout.LayoutParams(-1, dp(52)))
+        main.addView(header(), LinearLayout.LayoutParams(-1, dp(56)))
         main.addView(filters, LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(12) })
 
         scroll.apply {
@@ -128,6 +135,18 @@ internal class DropTray(context: Context, private val actions: TrayActions) : Fr
             addView(scroll, LayoutParams(-1, -1).apply { setMargins(dp(-16), 0, dp(-16), 0) })
             addView(empty, LayoutParams(-1, -1))
         }, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(12); bottomMargin = dp(12) })
+        repeatBar.apply {
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = GONE
+            setPadding(dp(20), dp(4), dp(8), dp(4))
+            background = Smoke(dp(28f), 0x14FFFFFF, 0x0AFFFFFF, dp(1f))
+            addView(repeatText, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(context.pill("定位") { state.repeat?.let { locate(it.id) } },
+                LinearLayout.LayoutParams(-2, dp(48)).apply { marginStart = dp(12) })
+            addView(context.iconButton(Glyph.CLOSE, "关闭提示") { hideRepeat.run() },
+                LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = dp(4) })
+        }
+        main.addView(repeatBar, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
         main.addView(transfers, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
         main.addView(composer, LinearLayout.LayoutParams(-1, -2))
         addView(main, LayoutParams(-1, -1))
@@ -159,16 +178,17 @@ internal class DropTray(context: Context, private val actions: TrayActions) : Fr
         }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(14); marginEnd = dp(12) })
         addView(LinearLayout(context).apply {
             setPadding(dp(4), dp(4), dp(4), dp(4))
-            background = GradientDrawable().apply { cornerRadius = dp(26f); setColor(Ink.WELL) }
+            background = GradientDrawable().apply { cornerRadius = dp(28f); setColor(Ink.WELL) }
             addView(inboxTab, LinearLayout.LayoutParams(-2, -1))
             addView(outboxTab, LinearLayout.LayoutParams(-2, -1))
-        }, LinearLayout.LayoutParams(-2, dp(52)))
+        }, LinearLayout.LayoutParams(-2, dp(56)))
         addView(clearView, LinearLayout.LayoutParams(-2, dp(48)).apply { marginStart = dp(10) })
         addView(pairButton, LinearLayout.LayoutParams(-2, dp(48)).apply { marginStart = dp(8) })
     }
 
     private fun tab(onClick: () -> Unit) = context.label(15f).apply {
         gravity = Gravity.CENTER
+        minWidth = dp(64)
         setPadding(dp(18), 0, dp(16), 0)
         isClickable = true
         isFocusable = true
@@ -241,9 +261,41 @@ internal class DropTray(context: Context, private val actions: TrayActions) : Fr
         this.state = state
         val now = clock()
         renderStatus()
-        pairing.render(state.address, state.pairing, now)
+        pairing.render(state.address, state.pairing, now, state.omniPack)
         transfers.render(state.transfers)
-        if (previous.items != state.items || grid.childCount == 0) renderItems()
+        if (previous.items != state.items || previous.packs != state.packs || previous.omniPack != state.omniPack ||
+            grid.childCount == 0) renderItems()
+        // A window opened later has no use for an old notice.
+        val repeat = state.repeat
+        if (repeat != null && repeat != previous.repeat && now - repeat.at < REPEAT_TIME) {
+            repeatText.show("${if (repeat.lane == Lane.INBOX) "托盘里已有" else "待取回里已有"}相同内容：${repeat.name}")
+            repeatBar.visibility = VISIBLE
+            removeCallbacks(hideRepeat)
+            postDelayed(hideRepeat, REPEAT_TIME)
+        }
+    }
+
+    /** Shows an entry wherever it is: the other list, behind a filter or on a later page. */
+    private fun locate(id: String) {
+        removeCallbacks(hideRepeat)
+        hideRepeat.run()
+        val target = state.items.firstOrNull { it.id == id }
+        if (target == null) {
+            notify("这项内容已经不在托盘里")
+            return
+        }
+        lane = target.lane
+        filters.reset(silent = true)
+        val order = state.items.filter { it.lane == lane }
+            .sortedWith(compareByDescending<DropItem> { it.pinned }.thenByDescending { it.createdAt })
+        shownLimit = maxOf(PAGE, (order.indexOfFirst { it.id == id } / PAGE + 1) * PAGE)
+        renderItems()
+        // The card gets its place in the next layout pass.
+        scroll.post {
+            val card = cards[id] ?: return@post
+            scroll.scrollTo(0, (grid.top + card.top - dp(12)).coerceAtLeast(0))
+            card.flash()
+        }
     }
 
     private fun renderStatus() {
@@ -293,13 +345,14 @@ internal class DropTray(context: Context, private val actions: TrayActions) : Fr
         filters.visibility = if (all.isEmpty()) GONE else VISIBLE
         filters.update(all.count { it.finished })
         val query = filters.query
-        val current = all.filter { filters.shelf.holds(it) && it.matches(query) }
+        val current = all.filter { filters.shelf.holds(it) && it.matches(query, state.omniPack, state.packs[it.sha256]) }
             .sortedWith(compareByDescending<DropItem> { it.pinned }.thenByDescending { it.createdAt })
         val visible = current.take(shownLimit)
         val ids = visible.mapTo(hashSetOf()) { it.id }
         cards.keys.retainAll(ids)
         grid.arrange(visible.map { item ->
-            cards.getOrPut(item.id) { ItemCard(context, actions, ::fly) }.apply { bind(item, now) }
+            cards.getOrPut(item.id) { ItemCard(context, actions, ::fly) }
+                .apply { bind(item, now, state.packs[item.sha256], state.omniPack) }
         })
         lastAgeRefresh = now
         more.visibility = if (current.size > visible.size) VISIBLE else GONE
@@ -335,7 +388,7 @@ internal class DropTray(context: Context, private val actions: TrayActions) : Fr
         if (view.isSelected == selected && view.background != null) return
         view.isSelected = selected
         view.setTextColor(if (selected) Ink.PRIMARY else Ink.SECONDARY)
-        view.background = context.plate(if (selected) 0x21FFFFFF else 0, 22f)
+        view.background = context.plate(if (selected) 0x21FFFFFF else 0, 24f)
     }
 
     /** The artwork leaps from its card into the outbox tab. Purely decorative. */
@@ -436,7 +489,10 @@ internal class DropTray(context: Context, private val actions: TrayActions) : Fr
         if (isAttachedToWindow && windowVisibility == VISIBLE) ticker.run()
     }
 
-    private companion object { const val PAGE = 60 }
+    private companion object {
+        const val PAGE = 60
+        const val REPEAT_TIME = 10_000L
+    }
 }
 
 /** Window-wide drop affordance: a soft white rim while a drag is in flight, a full target on hover. */

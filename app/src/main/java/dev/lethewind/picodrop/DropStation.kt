@@ -6,6 +6,9 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
+import dev.lethewind.picodrop.omnipack.OmniInspector
+import dev.lethewind.picodrop.omnipack.OmniSettings
+import dev.lethewind.picodrop.omnipack.isOmniPack
 import dev.lethewind.picodrop.lan.LanRelay
 import java.io.File
 import java.net.BindException
@@ -27,12 +30,17 @@ open class DropApp : Application() {
 
 /** Windows share one queue and one LAN listener. Only a mounted tray accepts connections. */
 internal class DropStation(private val app: Application) {
-    private val mutable = MutableStateFlow(TrayState())
+    private val settings = OmniSettings(app)
+    private val mutable = MutableStateFlow(TrayState(omniPack = settings.enabled))
     val state = mutable.asStateFlow()
     private val main = Handler(Looper.getMainLooper())
     private val control = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     private val copying = Dispatchers.IO.limitedParallelism(2)
     private val queue = QueueStore(app) { items -> mutable.update { it.copy(items = items) } }
+    // Packs can be 160 MiB, so checks stay off the control dispatcher and the queue's monitor.
+    // One background check at a time; a tapped pack has its own lane, so at most two packs are parsed.
+    val inspector = OmniInspector(CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1)),
+        onChange = { packs -> mutable.update { it.copy(packs = packs) } })
     private val importer = LocalImport(app.contentResolver, File(app.filesDir, "imports"), queue, ::progress)
     private val ready = control.async {
         queue.restore()
@@ -87,7 +95,7 @@ internal class DropStation(private val app: Application) {
             // A disconnected tray can still display saved authorizations and revoke them.
             val server = LanRelay(app, queue, { pairing ->
                 mutable.update { it.copy(pairing = pairing) }
-            }, ::progress)
+            }, ::progress, System::currentTimeMillis, ::repeated)
             relay = server
             val local = address ?: return
             val port = try {
@@ -117,6 +125,9 @@ internal class DropStation(private val app: Application) {
         }
     }
 
+    private fun repeated(item: DropItem) =
+        mutable.update { it.copy(repeat = Repeat(item.id, item.name, item.lane)) }
+
     fun pairing(requireNetwork: Boolean = false, action: Relay.() -> Unit) {
         control.launch {
             try {
@@ -144,11 +155,25 @@ internal class DropStation(private val app: Application) {
         }
     }
 
+    /** Checks packs that have no report yet, including everything restored after a restart. */
+    fun inspect(items: List<DropItem>) {
+        if (!mutable.value.omniPack) return
+        for (item in items) {
+            val sha = item.sha256 ?: continue
+            if (item.isOmniPack && !item.missing) inspector.inspect(sha) { queue.fileFor(item.id) }
+        }
+    }
+
+    fun omniPack(enabled: Boolean) {
+        settings.enabled = enabled
+        mutable.update { it.copy(omniPack = enabled) }
+    }
+
     fun send(uri: Uri): Job = control.launch(copying) {
         try {
             ready.await()
-            importer.send(uri)
-            notice("已加入回传队列")
+            val waiting = importer.send(uri)
+            if (waiting == null) notice("已加入回传队列") else repeated(waiting)
         } catch (_: Exception) {
             notice("文件读取失败，请检查访问权限与剩余空间")
         }

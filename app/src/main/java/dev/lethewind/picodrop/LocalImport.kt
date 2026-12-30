@@ -20,7 +20,8 @@ internal class LocalImport(
         directory.listFiles()?.forEach { it.delete() }
     }
 
-    fun send(uri: Uri) {
+    /** Returns the entry that already waits with this content, or null when a new one was added. */
+    fun send(uri: Uri): DropItem? {
         require(uri.scheme == ContentResolver.SCHEME_CONTENT)
         val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
         val info = resolver.query(uri, columns, null, null, null)?.use { cursor ->
@@ -61,7 +62,11 @@ internal class LocalImport(
                 }
             }
             if (size >= 0 && size != written) throw IOException("Incomplete document")
-            queue.addFile(file, name, mime, digest.digest().toHexString(), Lane.OUTBOX)
+            val sha256 = digest.digest().toHexString()
+            // Something the computer already fetched may well be wanted a second time.
+            val waiting = if (written > 0) queue.findFile(written, sha256, Lane.OUTBOX)?.takeUnless { it.done } else null
+            if (waiting == null) queue.addFile(file, name, mime, sha256, Lane.OUTBOX)
+            return waiting
         } finally {
             file.delete()
             progress(id, null)

@@ -78,12 +78,56 @@ internal class ProgressTrack(context: Context) : View(context) {
     }
 }
 
+/** Average speed over the last few seconds, so uneven chunks do not make the number jump. */
+internal class RateMeter {
+    private val samples = ArrayDeque<Pair<Long, Long>>()
+
+    fun add(bytes: Long, now: Long) {
+        val last = samples.lastOrNull()
+        if (last != null && bytes < last.second) samples.clear()
+        else if (last != null && (bytes == last.second || now - last.first < 200)) return
+        samples.addLast(now to bytes)
+        trim(now)
+    }
+
+    // One sample older than the window stays, as the point to measure from.
+    private fun trim(now: Long) {
+        while (samples.size > 2 && now - samples[1].first >= WINDOW) samples.removeFirst()
+    }
+
+    /** Bytes per second: null until there is enough to judge by, 0 when nothing arrives any more. */
+    fun rate(now: Long): Long? {
+        val last = samples.lastOrNull() ?: return null
+        if (now - last.first >= STALL) return 0
+        trim(now)
+        val first = samples.first()
+        val span = now - first.first
+        if (samples.size < 2 || span < 1000) return null
+        return (last.second - first.second) * 1000 / span
+    }
+
+    private companion object {
+        const val WINDOW = 5000L
+        const val STALL = 5000L
+    }
+}
+
+internal fun leftLabel(seconds: Long): String = when {
+    seconds < 60 -> "约剩 ${seconds.coerceAtLeast(1)} 秒"
+    seconds < 3600 -> "约剩 ${(seconds + 59) / 60} 分钟"
+    else -> String.format(java.util.Locale.ROOT, "约剩 %.1f 小时", seconds / 3600.0)
+}
+
 private class TransferRow(context: Context) : LinearLayout(context) {
     private val icon = ImageView(context).apply { scaleType = ImageView.ScaleType.CENTER }
     private val name = context.label(14f).apply { ellipsize = android.text.TextUtils.TruncateAt.MIDDLE }
     private val amount = context.label(13f, Ink.SECONDARY).apply { fontFeatureSettings = "tnum" }
     private val track = ProgressTrack(context)
     private var lane: Lane? = null
+    private val meter = RateMeter()
+    private var shown: Transfer? = null
+    private var pace = ""
+    private var paced = 0L
 
     init {
         gravity = Gravity.CENTER_VERTICAL
@@ -106,12 +150,42 @@ private class TransferRow(context: Context) : LinearLayout(context) {
             icon.setImageDrawable(GlyphDrawable(if (incoming) Glyph.DOWN else Glyph.UP, Ink.SECONDARY, dp(20), dp(1.5f)))
         }
         val fraction = if (next.total <= 0) 0f else (next.bytes.toDouble() / next.total).coerceIn(0.0, 1.0).toFloat()
-        val bytes = if (next.total > 0) next.bytes.coerceIn(0, next.total) else 0
+        shown = next
+        val now = SystemClock.elapsedRealtime()
+        meter.add(next.bytes, now)
         name.show(next.name)
-        amount.show("${sizeLabel(bytes)} / ${sizeLabel(next.total)} · ${(fraction * 100).toInt()}%")
+        // Byte counts arrive many times a second; the speed only needs to be readable.
+        if (now - paced >= 500) measure(now)
+        describe(next, fraction)
         track.set(fraction)
         contentDescription = "${if (incoming) "正在接收" else "电脑正在取回"} ${next.name}，${(fraction * 100).toInt()}%"
     }
+
+    /** Called every second as well, so a stalled transfer does not keep its last speed. */
+    fun tick() {
+        val current = shown ?: return
+        measure(SystemClock.elapsedRealtime())
+        describe(current, if (current.total <= 0) 0f else (current.bytes.toDouble() / current.total).coerceIn(0.0, 1.0).toFloat())
+    }
+
+    private fun measure(now: Long) {
+        paced = now
+        val current = shown ?: return
+        val rate = meter.rate(now)
+        val left = current.total - current.bytes
+        pace = when {
+            rate == null || (current.total > 0 && left <= 0) -> ""
+            rate <= 0 -> " · 等待数据"
+            current.total <= 0 -> " · ${sizeLabel(rate)}/s"
+            else -> " · ${sizeLabel(rate)}/s · ${leftLabel((left + rate - 1) / rate)}"
+        }
+    }
+
+    private fun describe(next: Transfer, fraction: Float) = amount.show(
+        // Some document providers do not tell the size.
+        if (next.total <= 0) sizeLabel(next.bytes.coerceAtLeast(0)) + pace
+        else "${sizeLabel(next.bytes.coerceIn(0, next.total))} / ${sizeLabel(next.total)} · ${(fraction * 100).toInt()}%$pace"
+    )
 }
 
 /** Keyed rows: byte updates only move the bar and rewrite one label. */
@@ -133,6 +207,8 @@ internal class TransferStrip(context: Context) : LinearLayout(context) {
         background = Smoke(dp(26f), 0x14FFFFFF, 0x0AFFFFFF, dp(1f))
         addView(more, LayoutParams(-1, -2).apply { topMargin = dp(10) })
     }
+
+    fun tick() = rows.values.forEach { it.tick() }
 
     fun render(transfers: List<Transfer>) {
         latest = transfers

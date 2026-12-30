@@ -14,7 +14,7 @@ globalThis.MessageChannel = class {
     this.port2 = { postMessage: () => setImmediate(() => this.port1.onmessage()) };
   }
 };
-const { createSender, explain, safeName } = require('../web/app.js');
+const { createSender, createPoller, explain, safeName } = require('../web/app.js');
 
 const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const pages = ['index.html', 'app.js', 'style.css'].map((name) =>
@@ -30,6 +30,7 @@ class Headset {
     this.blobs = new Map();
     this.calls = [];
     this.free = 256;
+    this.tray = new Map(); // names by digest
     this.hook = null;
     this.fetch = this.fetch.bind(this);
   }
@@ -48,6 +49,12 @@ class Headset {
     if (headers.Authorization !== `Bearer ${this.key}`) return reply({ error: 'Unauthorized' }, 401);
     if (url === '/v1/outbox') return reply({ items: this.outbox });
     if (url.startsWith('/v1/outbox/')) return new Response(this.blobs.get(url.slice(11)));
+    if (url === '/v1/status') return reply({ capacity: 256, remaining: this.free, receipts: this.received.map((name) => ({ name, state: 'waiting', receivedAt: 1 })) });
+    if (url === '/v1/duplicates') {
+      const { size, sha256 } = JSON.parse(body);
+      const twin = [...this.tray.values()].find((one) => one.size === size && (!sha256 || one.sha256 === sha256));
+      return reply(twin && sha256 ? { found: true, id: 'twin', name: twin.name } : { found: Boolean(twin) });
+    }
     if (url === '/v1/uploads') {
       if (this.free <= 0) return reply({ error: 'Tray full' }, 507);
       const id = `u${this.calls.length}`;
@@ -235,6 +242,77 @@ test('revoking ends the session, drops the list and saves nothing', async () => 
   assert.equal(sessions.at(-1).reason, 'expired');
   assert.equal(sender.outbox.size, 0);
   assert.equal(saved.length, 0);
+});
+
+test('a large file the tray already holds is not sent again', async () => {
+  const headset = new Headset();
+  const size = 5 * 1024 * 1024;
+  headset.tray.set('a', { name: '原来的.mp4', size, sha256: sha(Buffer.alloc(size, 7)) });
+  const { sender } = await start(headset);
+  const same = sender.addFile(file('copy.mp4', size));
+  await until(() => same.state === 'done');
+  assert.equal(same.twin, '原来的.mp4');
+  assert.ok(!headset.calls.includes('POST /v1/uploads'));
+  // Equal size with other content still goes through, using the digest that is already known.
+  const other = sender.addFile(new File([new Uint8Array(size).fill(8)], 'other.mp4'));
+  await until(() => other.state === 'done');
+  assert.equal(other.twin, undefined);
+  assert.deepEqual(headset.received, ['other.mp4']);
+});
+
+test('a receiver without the lookup or status still takes files', async () => {
+  const headset = new Headset();
+  headset.hook = (method, url) => ['/v1/duplicates', '/v1/status'].includes(url)
+    ? new Response('{"error":"x"}', { status: 404 }) : null;
+  const { sender } = await start(headset);
+  const items = ['1', '2'].map((name) => sender.addFile(file(name, 5 * 1024 * 1024)));
+  await until(() => items.every((item) => item.state === 'done'));
+  assert.equal(headset.calls.filter((call) => call.endsWith('/v1/duplicates')).length, 1);
+  await sender.refreshStatus();
+  await sender.refreshStatus();
+  assert.equal(headset.calls.filter((call) => call.endsWith('/v1/status')).length, 1);
+});
+
+test('polling stops for good once access is revoked', async () => {
+  const headset = new Headset();
+  const seen = [];
+  const results = [];
+  let poller;
+  const { sender, sessions } = await start(headset, {
+    onStatus: (status) => { seen.push(status); if (!status) poller.stop(); }
+  });
+  poller = createPoller({ ask: sender.refreshStatus, onResult: (error) => results.push(error), base: 2 });
+  poller.start();
+  await until(() => seen.length >= 3);
+  assert.equal(seen[0].remaining, 256);
+  headset.key = 'k2';
+  await until(() => sessions.at(-1).paired === false);
+  assert.equal(seen.at(-1), null);
+  const calls = headset.calls.length;
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(headset.calls.length, calls);
+  assert.ok(results.every((error) => error === null));
+  assert.ok(headset.calls.every((call) => !call.includes('k1')));
+});
+
+test('polling backs off while the headset is away and never overlaps', async () => {
+  let running = 0;
+  const times = [];
+  const poller = createPoller({
+    base: 10, max: 40,
+    async ask() {
+      assert.equal(++running, 1);
+      times.push(Date.now());
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      running--;
+      throw new Error('away');
+    }
+  });
+  poller.start();
+  poller.start();
+  await until(() => times.length === 5);
+  poller.stop();
+  assert.ok(times[4] - times[3] >= 38, 'the pause grew');
 });
 
 test('file names lose paths, reserved names and invisible characters', () => {

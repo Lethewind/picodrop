@@ -2,6 +2,7 @@ package dev.lethewind.picodrop.lan
 
 import java.io.EOFException
 import java.io.IOException
+import java.io.InputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -76,13 +77,15 @@ internal class HttpServer(
             socket.useQuietly {
                 it.soTimeout = 15_000
                 val response = Response(it.getOutputStream()) { renew(socket) }
+                val input = it.getInputStream().buffered()
                 try {
-                    val request = readRequest(it.getInputStream().buffered())
+                    val request = readRequest(input)
                     // A large video is read back from disk for verification before the first response byte.
                     if (request.method == "POST" && request.target.endsWith("/complete")) renew(socket, 600)
                     handle(request, response)
                 } catch (error: HttpError) {
                     response.error(error.status, error.reason, error.offset)
+                    linger(it, input)
                 } catch (_: SocketTimeoutException) {
                     response.error(408, "Request timeout")
                 } catch (_: EOFException) {
@@ -93,6 +96,29 @@ internal class HttpServer(
             }
         } finally {
             connections.remove(socket)
+        }
+    }
+
+    /**
+     * Closing with unread bytes resets the connection, which can wipe out the answer before the
+     * sender reads it. Swallow the refused body, within the bounds of one chunk and two seconds.
+     */
+    private fun linger(socket: Socket, input: InputStream) {
+        socket.shutdownOutput()
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+        val buffer = ByteArray(64 * 1024)
+        var left = LINGER_BYTES
+        try {
+            while (left > 0) {
+                val wait = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+                if (wait <= 0) return
+                socket.soTimeout = wait.toInt()
+                val count = input.read(buffer)
+                if (count < 0) return
+                left -= count
+            }
+        } catch (_: SocketTimeoutException) {
+            // The sender had its chance.
         }
     }
 
@@ -114,4 +140,6 @@ internal class HttpServer(
             // A peer can disconnect even while receiving an error response.
         }
     }
+
+    private companion object { const val LINGER_BYTES = 4_194_304 + 64 * 1024 }
 }

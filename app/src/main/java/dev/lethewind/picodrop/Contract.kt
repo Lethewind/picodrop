@@ -1,6 +1,7 @@
 package dev.lethewind.picodrop
 
 import android.net.Uri
+import dev.lethewind.picodrop.omnipack.OmniReport
 import java.io.File
 import java.io.InputStream
 import java.net.InetAddress
@@ -38,12 +39,19 @@ data class Pairing(
     val autoExpire: Boolean = true
 )
 
+/** Content that arrived again, and the entry that already holds it. */
+data class Repeat(val id: String, val name: String, val lane: Lane, val at: Long = System.currentTimeMillis())
+
 data class TrayState(
     val address: String = "",
     val pairing: Pairing = Pairing(),
     val items: List<DropItem> = emptyList(),
     val transfers: List<Transfer> = emptyList(),
-    val status: String = "正在连接局域网"
+    val status: String = "正在连接局域网",
+    /** The knowledge pack switch, and finished checks keyed by item SHA-256. */
+    val omniPack: Boolean = true,
+    val packs: Map<String, OmniReport> = emptyMap(),
+    val repeat: Repeat? = null
 )
 
 /** Main-thread callbacks. A new code must be requested after successful use. */
@@ -61,6 +69,7 @@ interface TrayActions {
     fun sendClipboard()
     fun pickFile()
     fun sendUri(uri: Uri)
+    fun omniPack(enabled: Boolean) = Unit
 }
 
 /** Synchronous, invoked on an I/O thread. File ownership moves only on success. */
@@ -73,6 +82,10 @@ interface DropQueue {
     /** Every byte went out. The entry stays until it is acknowledged or cleared. */
     fun delivered(id: String) = Unit
     fun remaining(): Int = Int.MAX_VALUE
+    /** A received file of this size, and with exactly this content when a digest is given. */
+    fun findFile(size: Long, sha256: String? = null): DropItem? = null
+    /** Any entry that is still in the tray. */
+    fun find(id: String): DropItem? = null
 }
 
 interface Relay : AutoCloseable {

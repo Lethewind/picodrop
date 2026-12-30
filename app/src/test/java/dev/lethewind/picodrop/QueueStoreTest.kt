@@ -185,6 +185,35 @@ class QueueStoreTest {
         assertThrows(IOException::class.java) { store.sendBack(lost.id) }
     }
 
+    @Test fun findsEqualContentOnlyWhileItsBytesExist() {
+        val item = receive("a.pdf")
+        val size = bytes.size.toLong()
+        assertEquals(item, store.findFile(size, digest))
+        assertEquals(item, store.findFile(size))
+        assertNull(store.findFile(size, "0".repeat(64)))
+        assertNull(store.findFile(size + 1, digest))
+        assertNull(store.findFile(size, digest, Lane.OUTBOX))
+        assertTrue(store.fileFor(item.id)!!.delete())
+        assertNull(store.findFile(size, digest))
+        assertTrue(store.find(item.id)!!.missing)
+        assertNull(store.find("gone"))
+    }
+
+    @Test fun aWaitingReturnIsNotQueuedTwiceUntilItWasFetched() {
+        val uri = Uri.parse("content://example.test/same")
+        val importer = LocalImport(app.contentResolver, File(app.filesDir, "imports"), store) { _, _ -> }
+        importer.restore()
+        shadowOf(app.contentResolver).registerInputStreamSupplier(uri) { bytes.inputStream() }
+        assertNull(importer.send(uri))
+        val first = store.outbox().single()
+        assertEquals(first, importer.send(uri))
+        assertEquals(1, items.size)
+        assertTrue(File(app.filesDir, "imports").listFiles()!!.isEmpty())
+        store.delivered(first.id)
+        assertNull(importer.send(uri))
+        assertEquals(2, items.size)
+    }
+
     @Test fun capacityIsReportedAndEnforced() {
         assertEquals(256, store.remaining())
         repeat(256) { store.receiveText(Kind.TEXT, "$it") }

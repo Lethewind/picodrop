@@ -1,6 +1,7 @@
 package dev.lethewind.picodrop.lan
 
 import android.annotation.SuppressLint
+import dev.lethewind.picodrop.DropItem
 import dev.lethewind.picodrop.DropQueue
 import dev.lethewind.picodrop.Lane
 import dev.lethewind.picodrop.Transfer
@@ -16,7 +17,9 @@ internal class Uploads(
     private val directory: File,
     private val queue: DropQueue,
     private val now: () -> Long,
-    private val onProgress: (String, Transfer?) -> Unit
+    private val onProgress: (String, Transfer?) -> Unit,
+    /** The owner, the tray entry and whether that entry was already there. */
+    private val onReceived: (String, DropItem, Boolean) -> Unit
 ) {
     private class Upload(
         val owner: String,
@@ -29,14 +32,18 @@ internal class Uploads(
         val id = UUID.randomUUID().toString()
         var offset = 0L
         var activeBody: InputStream? = null
-        @Volatile var cancelled = false
+        /** The queue is taking the file over, so it is too late to call the upload off. */
+        var publishing = false
+        /** The status a stopped worker answers with: 401 once access is gone, 410 after an abort. */
+        @Volatile private var stopped = 0
+        val cancelled get() = stopped != 0
 
         fun checkActive() {
-            if (cancelled) fail(401, "Upload cancelled")
+            if (cancelled) fail(stopped, "Upload cancelled")
         }
 
-        fun cancel() {
-            cancelled = true
+        fun cancel(status: Int = 401) {
+            if (!cancelled) stopped = status
             try {
                 activeBody?.close()
             } catch (_: IOException) {
@@ -46,6 +53,8 @@ internal class Uploads(
     }
 
     private val pending = mutableMapOf<String, Upload>()
+    // Looking for a twin and publishing are one step, so equal uploads cannot both land.
+    private val publication = Any()
 
     fun prepare() {
         check(directory.isDirectory || directory.mkdirs())
@@ -67,9 +76,15 @@ internal class Uploads(
         if (size < 0) fail(400, "Invalid file size")
         val mime = if (metadata.isNull("mime")) BINARY else metadata.string("mime").ifBlank { BINARY }
         if (mime.length > 255 || mime.any { it.isISOControl() }) fail(400, "Invalid media type")
-        if (pending.size >= 4) fail(429, "Too many uploads")
+        // An upload whose sender went quiet can be resumed, but not at the expense of a live one.
+        val time = now()
+        val quiet = pending.values.filter { it.activeBody == null && time - it.touched >= QUIET }
+            .sortedBy { it.touched }
         // Refuse up front: a batch should not send whole files that have no slot to land in.
-        if (queue.remaining() <= pending.size) fail(507, "Tray full")
+        val excess = pending.size + 1 - queue.remaining()
+        if (excess > quiet.size) fail(507, "Tray full")
+        if (pending.size - 3 > quiet.size) fail(429, "Too many uploads")
+        quiet.take(maxOf(excess, pending.size - 3, 0)).forEach { discard(it) }
         val reserved = pending.values.sumOf { it.size - it.offset }
         // Budget temporary uploads against free space while keeping other apps' caches intact.
         @SuppressLint("UsableSpace")
@@ -87,9 +102,21 @@ internal class Uploads(
         val resource = request.target.removePrefix("/v1/uploads/")
         val id = resource.takeWhile { it != '?' && it != '/' }
         val suffix = resource.substring(id.length)
+        val abort = request.method == "DELETE" && suffix.isEmpty()
+        // Browser fetch uses {} to force a Content-Length, the CLI uses zero bytes.
+        if (abort && request.length != 0L && (request.length != 2L ||
+            request.body.read() != '{'.code || request.body.read() != '}'.code)) {
+            fail(400, "Expected empty object")
+        }
         val upload = synchronized(this) {
             val current = pending[id]
             if (current == null || current.owner != owner || current.cancelled) fail(404, "Upload missing")
+            if (abort && !current.publishing) {
+                // A chunk may still be arriving on a dead connection. Its worker must not hold the slot.
+                current.cancel(410)
+                discard(current)
+                return JSONObject().put("ok", true)
+            }
             if (current.activeBody != null) fail(409, "Upload busy", current.offset)
             current.activeBody = request.body
             current
@@ -103,15 +130,6 @@ internal class Uploads(
                 }
                 request.method == "POST" && suffix == "/complete" ->
                     complete(upload, request.json().string("sha256"))
-                request.method == "DELETE" && suffix.isEmpty() -> {
-                    // Browser fetch uses {} to force a Content-Length, the CLI uses zero bytes.
-                    if (request.length != 0L && (request.length != 2L ||
-                        request.body.read() != '{'.code || request.body.read() != '}'.code)) {
-                        fail(400, "Expected empty object")
-                    }
-                    discard(upload)
-                    JSONObject().put("ok", true)
-                }
                 else -> fail(404, "Unknown path")
             }
         } finally {
@@ -119,8 +137,18 @@ internal class Uploads(
                 upload.activeBody = null
                 upload.touched = now()
             }
-            if (upload.cancelled) discard(upload)
+            if (upload.cancelled) {
+                discard(upload)
+                // An abort can delete the file just before this worker opens it again.
+                upload.file.delete()
+            }
         }
+    }
+
+    /** The client never learned this id, so nobody could resume or abort it. */
+    @Synchronized
+    fun abandon(id: String) {
+        pending[id]?.takeIf { it.activeBody == null }?.let { discard(it) }
     }
 
     private fun append(upload: Upload, request: Request, offset: Long): JSONObject {
@@ -134,7 +162,10 @@ internal class Uploads(
                     progress(upload, offset + written)
                 }
             }
-            synchronized(this) { upload.offset += request.length }
+            synchronized(this) {
+                upload.checkActive()
+                upload.offset += request.length
+            }
             return JSONObject().put("offset", upload.offset)
         } catch (error: Exception) {
             discard(upload)
@@ -158,10 +189,24 @@ internal class Uploads(
             }
             val actual = digest.digest().toHexString()
             if (upload.file.length() != upload.size || expected != actual) fail(422, "Digest mismatch")
-            upload.checkActive()
-            val item = queue.receiveFile(upload.file, upload.name, upload.mime, actual)
-            moved = true
-            return JSONObject().put("id", item.id).put("sha256", actual)
+            var known: DropItem? = null
+            val item = synchronized(publication) {
+                // Empty files are all alike, so only their names tell them apart.
+                known = if (upload.size > 0) queue.findFile(upload.size, actual) else null
+                known ?: run {
+                    if (queue.remaining() <= 0) fail(507, "Tray full")
+                    synchronized(this) {
+                        upload.checkActive()
+                        upload.publishing = true
+                    }
+                    queue.receiveFile(upload.file, upload.name, upload.mime, actual).also { moved = true }
+                }
+            }
+            // A published file has arrived, whatever happens to the access afterwards.
+            if (known != null) upload.checkActive()
+            onReceived(upload.owner, item, known != null)
+            val reply = JSONObject().put("id", item.id).put("sha256", actual)
+            return if (known == null) reply else reply.put("duplicate", true).put("name", item.name)
         } finally {
             discard(upload, moved)
         }
@@ -178,15 +223,21 @@ internal class Uploads(
         }
     }
 
+    /** The file goes first, so a freed slot never comes with leftover bytes. */
+    @Synchronized
     private fun discard(upload: Upload, moved: Boolean = false) {
-        synchronized(this) {
-            if (pending.remove(upload.id) == null) return
-        }
+        if (upload.id !in pending) return
         if (!moved) upload.file.delete()
+        pending.remove(upload.id)
         onProgress(upload.id, null)
     }
 
+    /** Reported under the monitor, so a late byte count cannot bring a finished row back. */
+    @Synchronized
     private fun progress(upload: Upload, bytes: Long) {
+        if (upload.id !in pending) return
         onProgress(upload.id, Transfer(upload.id, upload.name, bytes, upload.size, Lane.INBOX))
     }
+
+    private companion object { const val QUIET = 60_000L }
 }

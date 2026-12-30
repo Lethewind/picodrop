@@ -17,7 +17,10 @@ import dev.lethewind.picodrop.DropItem
 import dev.lethewind.picodrop.Kind
 import dev.lethewind.picodrop.Lane
 import dev.lethewind.picodrop.TrayActions
-import dev.lethewind.picodrop.partner
+import dev.lethewind.picodrop.omnipack.OmniReport
+import dev.lethewind.picodrop.omnipack.OmniStatus
+import dev.lethewind.picodrop.omnipack.isOmniPack
+import dev.lethewind.picodrop.omnipack.recommended
 import java.util.Locale
 
 /** Identity of a content type: name, a low-chroma dot, a line icon and what a tap does. */
@@ -66,6 +69,19 @@ internal fun ageLabel(created: Long, now: Long): String {
     }
 }
 
+/** The reason leads, so a one-line row never hides it. */
+internal fun packSummary(report: OmniReport?): String {
+    if (report == null) return "知识包 · 正在校验…"
+    val counts = listOfNotNull(report.pages?.let { "$it 页" }, report.blocks?.let { "$it 块" },
+        report.tables?.let { "$it 表" }, report.refs?.let { "引用 $it" }).joinToString(" · ")
+    return when (report.status) {
+        OmniStatus.OK -> "知识包 · $counts"
+        OmniStatus.DEGRADED -> "部分降级：${report.reason}\n$counts"
+        OmniStatus.REJECTED -> "知识包无效：${report.reason}"
+        OmniStatus.UNREADABLE -> "知识包 · ${report.reason}"
+    }
+}
+
 /** One pane of lit glass with a hairline icon. Every type shares it, so a full tray stays calm. */
 internal class KindArt(context: Context) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -101,7 +117,10 @@ internal class ItemCard(context: Context, actions: TrayActions, onThrow: (ItemCa
     private val dot = View(context).apply { background = tint }
     private val kind = context.label(13f, Ink.SECONDARY)
     private val meta = context.label(13f, Ink.TERTIARY)
-    private val primary = context.pill("", tone = Tone.QUIET) { act(actions) }
+    // Short labels are narrower than the touch target; they still line up with the title.
+    private val primary = context.pill("", tone = Tone.QUIET) { act(actions) }.apply {
+        gravity = Gravity.CENTER_VERTICAL or Gravity.START
+    }
     private val copy = context.iconButton(Glyph.COPY, "复制") { actions.copy(item) }
     private val back = context.pill("甩回", Glyph.THROW, Tone.QUIET) {
         onThrow(this)
@@ -113,6 +132,8 @@ internal class ItemCard(context: Context, actions: TrayActions, onThrow: (ItemCa
     private val waiting = context.label(13f, Ink.TERTIARY)
     private val pin = context.iconButton(Glyph.PIN, "置顶") { actions.pin(item) }
     private var bound: DropItem? = null
+    private var report: OmniReport? = null
+    private var omniPacks = true
     private var shallow: Boolean? = null
     private var narrow = false
     private val summary = LinearLayout(context)
@@ -142,7 +163,7 @@ internal class ItemCard(context: Context, actions: TrayActions, onThrow: (ItemCa
         buttons.apply {
             gravity = Gravity.CENTER_VERTICAL
             addView(primary, LinearLayout.LayoutParams(-2, dp(48)))
-            addView(copy, LinearLayout.LayoutParams(dp(48), dp(48)))
+            addView(copy, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = dp(4) })
             addView(Space(context), LinearLayout.LayoutParams(0, 1, 1f))
             addView(back, LinearLayout.LayoutParams(-2, dp(48)).apply { marginStart = dp(8) })
             addView(waiting, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(12); marginEnd = dp(12) })
@@ -186,7 +207,8 @@ internal class ItemCard(context: Context, actions: TrayActions, onThrow: (ItemCa
 
     private fun fitLines() {
         val kind = bound?.kind ?: return
-        title.maxLines = if (shallow == true || kind == Kind.URL) 1 else 2
+        // A pack needs the height for its summary.
+        title.maxLines = if (shallow == true || kind == Kind.URL || (omniPacks && item.isOmniPack)) 1 else 2
         body.maxLines = if (shallow == true) (if (kind == Kind.TEXT) 2 else 1) else if (kind == Kind.TEXT) 3 else 2
     }
 
@@ -194,23 +216,33 @@ internal class ItemCard(context: Context, actions: TrayActions, onThrow: (ItemCa
         if (item.kind == Kind.TEXT && item.biliVideo == null) actions.copy(item) else actions.open(item)
     }
 
-    fun bind(next: DropItem, now: Long) {
+    fun bind(next: DropItem, now: Long, pack: OmniReport? = report, packs: Boolean = omniPacks) {
         item = next
         // The state leads, so a narrow card shortens the age instead.
         val progress = if (next.missing) "已失效" else if (next.done && next.lane == Lane.INBOX) "已处理" else null
         meta.show(listOfNotNull(progress, sizeLabel(next.size).takeIf { next.kind != Kind.URL },
             ageLabel(next.createdAt, now)).joinToString(" · "))
-        if (bound == next) return
+        if (bound == next && report == pack && omniPacks == packs) return
+        report = pack
+        omniPacks = packs
         val look = Look.of(next.kind)
-        val verb = next.partner?.let { "在 ${it.label} 打开" } ?: look.verb
+        val knowledge = packs && next.isOmniPack
+        // Nothing checks a missing file, so it has no summary to wait for.
+        val summarised = knowledge && !next.missing
+        // A rejected pack is only ever offered as a plain file.
+        val verb = next.recommended(packs)
+            ?.takeUnless { knowledge && (next.missing || pack?.status == OmniStatus.REJECTED) }
+            ?.let { "在 ${it.label} 打开" } ?: look.verb
         primary.show(verb)
         copy.visibility = if (next.kind == Kind.TEXT && next.biliVideo == null) GONE else VISIBLE
         if (bound?.kind != next.kind) {
             art.bind(look)
-            kind.show(look.label)
             tint.setColor(look.dot)
             primary.fade(Ink.PRIMARY)
         }
+        // The link can sit far below the opening, so the card says that it found one.
+        val type = if (next.biliVideo != null) "${look.label} · B 站视频" else look.label
+        kind.show(type)
         // A message may hold 64 KB; a card only ever lays out its opening.
         val opening = next.text?.take(320)?.trim()?.replace(Regex("\\s+"), " ").orEmpty()
         when (next.kind) {
@@ -229,8 +261,8 @@ internal class ItemCard(context: Context, actions: TrayActions, onThrow: (ItemCa
             }
             else -> {
                 title.visibility = VISIBLE
-                title.show(next.name)
-                plain("")
+                title.show(pack?.title?.takeIf { summarised } ?: next.name)
+                plain(if (summarised) packSummary(pack) else "")
             }
         }
         val inbox = next.lane == Lane.INBOX
@@ -244,10 +276,19 @@ internal class ItemCard(context: Context, actions: TrayActions, onThrow: (ItemCa
         // A pinned card sits a little closer to the light. No colour is needed to say so.
         background = if (next.pinned) Smoke(dp(26f), 0x21FFFFFF, 0x0FFFFFFF, dp(1f), lift = true, rimLight = 0.30f)
             else Smoke(dp(26f), 0x17FFFFFF, 0x0AFFFFFF, dp(1f), lift = true)
-        contentDescription = listOf(look.label, if (next.kind == Kind.TEXT) opening.take(80) else title.text,
+        contentDescription = listOf(type, if (next.kind == Kind.TEXT) opening.take(80) else title.text,
+            if (summarised) body.text else "",
             if (next.pinned) "已置顶" else "", progress.orEmpty(), "点按$verb").filter { it.isNotEmpty() }.joinToString("，")
         bound = next
         fitLines()
+    }
+
+    /** Points the card out after a jump to it. */
+    fun flash() {
+        requestFocus()
+        if (!android.animation.ValueAnimator.areAnimatorsEnabled()) return
+        alpha = 0.3f
+        animate().alpha(1f).setStartDelay(0).setDuration(900).start()
     }
 
     private fun plain(value: String) {

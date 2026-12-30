@@ -200,15 +200,11 @@ internal class PairingCard(context: Context, actions: TrayActions, onClose: () -
     private val toggle = Toggle(context)
     private var pairing = Pairing()
     private val expiryHint = context.label(13f, Ink.TERTIARY)
-    private val expiry = object : LinearLayout(context) {
-        override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
-            super.onInitializeAccessibilityNodeInfo(info)
-            info.className = "android.widget.Switch"
-            info.isCheckable = true
-            @Suppress("DEPRECATION")
-            info.isChecked = pairing.autoExpire
-        }
-    }
+    private val expiry = switchRow(context) { pairing.autoExpire }
+    private var omniPacks = true
+    private val packToggle = Toggle(context)
+    private val packHint = context.label(13f, Ink.TERTIARY)
+    private val packRow = switchRow(context) { omniPacks }
     private val close = context.iconButton(Glyph.CLOSE, "关闭", onClose)
     private val body = LinearLayout(context)
     private val scan = LinearLayout(context)
@@ -238,19 +234,8 @@ internal class PairingCard(context: Context, actions: TrayActions, onClose: () -
             gravity = Gravity.CENTER
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
 
-        expiry.gravity = Gravity.CENTER_VERTICAL
-        expiry.minimumHeight = dp(60)
-        expiry.setPadding(0, dp(8), 0, dp(8))
-        expiry.background = context.plate(0, 18f)
-        expiry.isClickable = true
-        expiry.isFocusable = true
-        expiry.setOnClickListener { actions.autoExpire(!pairing.autoExpire) }
-        expiry.addView(LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(context.label(15f).apply { text = "授权自动过期" })
-            addView(expiryHint, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(5) })
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        expiry.addView(toggle, LinearLayout.LayoutParams(dp(46), dp(28)).apply { marginStart = dp(10) })
+        fillSwitch(expiry, "授权自动过期", expiryHint, toggle) { actions.autoExpire(!pairing.autoExpire) }
+        fillSwitch(packRow, "知识包直达 OmniRead", packHint, packToggle) { actions.omniPack(!omniPacks) }
 
         access.orientation = LinearLayout.VERTICAL
         access.addView(code, LinearLayout.LayoutParams(-1, dp(56)))
@@ -264,6 +249,7 @@ internal class PairingCard(context: Context, actions: TrayActions, onClose: () -
             addView(revokeView, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginStart = dp(8) })
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
         access.addView(expiry, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        access.addView(packRow, LinearLayout.LayoutParams(-1, -2))
 
         body.addView(scan)
         body.addView(access)
@@ -279,6 +265,32 @@ internal class PairingCard(context: Context, actions: TrayActions, onClose: () -
             addView(content)
         }, LayoutParams(-1, -2, Gravity.CENTER_VERTICAL))
         arrange(false)
+    }
+
+    private fun switchRow(context: Context, checked: () -> Boolean) = object : LinearLayout(context) {
+        override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+            super.onInitializeAccessibilityNodeInfo(info)
+            info.className = "android.widget.Switch"
+            info.isCheckable = true
+            @Suppress("DEPRECATION")
+            info.isChecked = checked()
+        }
+    }
+
+    private fun fillSwitch(row: LinearLayout, title: String, hint: View, switch: Toggle, onClick: () -> Unit) {
+        row.gravity = Gravity.CENTER_VERTICAL
+        row.minimumHeight = dp(60)
+        row.setPadding(0, dp(8), 0, dp(8))
+        row.background = context.plate(0, 18f)
+        row.isClickable = true
+        row.isFocusable = true
+        row.setOnClickListener { onClick() }
+        row.addView(LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(context.label(15f).apply { text = title })
+            addView(hint, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(5) })
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        row.addView(switch, LinearLayout.LayoutParams(dp(46), dp(28)).apply { marginStart = dp(10) })
     }
 
     /** Docked cards stack vertically; the floating compact card puts the code beside the QR. */
@@ -298,8 +310,11 @@ internal class PairingCard(context: Context, actions: TrayActions, onClose: () -
             else Smoke(dp(32f), 0x12FFFFFF, 0x08FFFFFF, dp(1f), lift = true)
     }
 
-    fun render(url: String, next: Pairing, now: Long) {
+    fun render(url: String, next: Pairing, now: Long, packs: Boolean = true) {
         pairing = next
+        omniPacks = packs
+        packToggle.set(packs)
+        packHint.show(if (packs) ".omnipack 校验后交给 OmniRead" else ".omnipack 按普通文件处理")
         qr.encode(url)
         address.show(url.ifBlank { "正在获取局域网地址" })
         paired.show(if (next.pairedCount > 0) "已授权 ${next.pairedCount} 台设备" else "还没有授权设备")

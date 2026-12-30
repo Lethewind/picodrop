@@ -42,6 +42,7 @@ import java.util.zip.ZipOutputStream
 class LanRelayTest {
     private val time = AtomicLong(System.currentTimeMillis())
     private val events = CopyOnWriteArrayList<Pair<String, Transfer?>>()
+    private val repeats = CopyOnWriteArrayList<String>()
     private val chunkStarted = CountDownLatch(1)
     private val transferCleared = CountDownLatch(1)
     @Volatile private var pairing = Pairing()
@@ -59,7 +60,7 @@ class LanRelayTest {
     }
 
     private fun start() {
-        relay = LanRelay(context, queue, { pairing = it }, ::progress, time::get)
+        relay = LanRelay(context, queue, { pairing = it }, ::progress, time::get, { repeats.add(it.id) })
         client = Loopback(relay.start(InetAddress.getLoopbackAddress(), 0))
         assertTrue(client.port > 0)
     }
@@ -552,6 +553,137 @@ class LanRelayTest {
         client.post("/v1/uploads", metadata(1), token).json(401)
     }
 
+    private fun upload(token: String, bytes: ByteArray, name: String = "file.bin"): Reply {
+        val id = create(token, bytes.size, name)
+        put(token, id, 0, bytes).json()
+        return complete(token, id, bytes).also { assertCleared(id) }
+    }
+
+    @Test
+    fun abortWhileAChunkIsStalledFreesTheSlotAtOnce() {
+        val token = pair()
+        queue.free = 1
+        val id = create(token, 2)
+        client.connect().use { socket ->
+            socket.getOutputStream().write(("PUT /v1/uploads/$id?offset=0 HTTP/1.1\r\nHost: localhost\r\n" +
+                "Authorization: Bearer $token\r\nContent-Length: 2\r\n\r\na").toByteArray())
+            assertTrue(chunkStarted.await(5, TimeUnit.SECONDS))
+            client.send("DELETE", "/v1/uploads/$id", token).json()
+            assertCleared(id)
+            val next = create(token, 1)
+            client.send("DELETE", "/v1/uploads/$next", token).json()
+        }
+        assertTrue(queue.files.isEmpty())
+    }
+
+    @Test
+    fun disconnectingMidChunkRemovesThePartialFile() {
+        val token = pair()
+        val id = create(token, 9)
+        client.connect().use { socket ->
+            socket.getOutputStream().write(("PUT /v1/uploads/$id?offset=0 HTTP/1.1\r\nHost: localhost\r\n" +
+                "Authorization: Bearer $token\r\nContent-Length: 9\r\n\r\nab").toByteArray())
+            assertTrue(chunkStarted.await(5, TimeUnit.SECONDS))
+        }
+        assertTrue(transferCleared.await(5, TimeUnit.SECONDS))
+        assertCleared(id)
+        client.send("GET", "/v1/uploads/$id", token).json(404)
+    }
+
+    @Test
+    fun quietUploadsGiveWayOnlyWhenThatMakesRoom() {
+        val token = pair()
+        val old = List(4) { create(token, 2) }
+        client.post("/v1/uploads", metadata(1), token).json(429)
+        time.addAndGet(60_000)
+        queue.free = 0
+        client.post("/v1/uploads", metadata(1), token).json(507)
+        assertEquals(4, staging.listFiles()!!.size)
+        queue.free = 256
+        val fresh = create(token, 1)
+        assertEquals(4, staging.listFiles()!!.size)
+        val alive = old.filter { client.send("GET", "/v1/uploads/$it", token).status == 200 }
+        assertEquals(3, alive.size)
+        (alive + fresh).forEach { client.send("DELETE", "/v1/uploads/$it", token).json() }
+    }
+
+    @Test
+    fun equalContentIsStoredOnceAndPointsToTheExistingEntry() {
+        val token = pair()
+        val bytes = "same".toByteArray()
+        val first = upload(token, bytes, "first.omnipack").json()
+        assertFalse(first.has("duplicate"))
+        val again = upload(token, bytes, "again.omnipack").json()
+        assertTrue(again.getBoolean("duplicate"))
+        assertEquals(first.getString("id"), again.getString("id"))
+        assertEquals("first.omnipack", again.getString("name"))
+        assertEquals(1, queue.files.size)
+        assertEquals(listOf(first.getString("id")), repeats.toList())
+        // Empty files are not treated as the same document.
+        repeat(2) {
+            val id = create(token, 0)
+            assertFalse(complete(token, id, byteArrayOf()).json().has("duplicate"))
+        }
+        assertEquals(3, queue.files.size)
+    }
+
+    @Test
+    fun simultaneousEqualUploadsLandOnce() {
+        val token = pair()
+        val bytes = ByteArray(200_000) { it.toByte() }
+        val ids = List(3) { create(token, bytes.size).also { id -> put(token, id, 0, bytes).json() } }
+        val pool = Executors.newFixedThreadPool(3)
+        try {
+            val replies = ids.map { id -> pool.submit<Reply> { complete(token, id, bytes) } }
+                .map { it.get(10, TimeUnit.SECONDS).json() }
+            assertEquals(1, replies.map { it.getString("id") }.toSet().size)
+            assertEquals(2, replies.count { it.has("duplicate") })
+        } finally {
+            pool.shutdownNow()
+        }
+        assertEquals(1, queue.files.size)
+    }
+
+    @Test
+    fun lookupNeedsAccessAndTheDigestBeforeItNamesAnything() {
+        val token = pair()
+        val bytes = "known".toByteArray()
+        val id = upload(token, bytes).json().getString("id")
+        fun ask(size: Any?, digest: String?, key: String? = token) =
+            client.post("/v1/duplicates", JSONObject().put("size", size).put("sha256", digest), key)
+        ask(bytes.size, sha(bytes), null).json(401)
+        val hint = ask(bytes.size, null).json()
+        assertTrue(hint.getBoolean("found"))
+        assertEquals(1, hint.length())
+        assertEquals(id, ask(bytes.size, sha(bytes)).json().getString("id"))
+        assertFalse(ask(bytes.size, "0".repeat(64)).json().getBoolean("found"))
+        ask(bytes.size, "x").json(400)
+        ask(0, null).json(400)
+        ask("5", null).json(400)
+    }
+
+    @Test
+    fun statusShowsOnlyTheOwnDeliveriesAndEndsWithAccess() {
+        val token = pair()
+        relay.newCode()
+        val other = pair()
+        queue.free = 200
+        upload(token, "mine".toByteArray(), "mine.pdf").json()
+        client.send("GET", "/v1/status").json(401)
+        val status = client.send("GET", "/v1/status", token).json()
+        assertEquals(256, status.getInt("capacity"))
+        assertEquals(200, status.getInt("remaining"))
+        val receipt = status.getJSONArray("receipts").getJSONObject(0)
+        assertEquals("mine.pdf", receipt.getString("name"))
+        assertEquals("waiting", receipt.getString("state"))
+        assertEquals(0, client.send("GET", "/v1/status", other).json().getJSONArray("receipts").length())
+        queue.files.clear()
+        assertEquals("removed", client.send("GET", "/v1/status", token).json()
+            .getJSONArray("receipts").getJSONObject(0).getString("state"))
+        relay.revokeAll()
+        client.send("GET", "/v1/status", token).json(401)
+    }
+
     private fun attempt(code: String) = client.post("/v1/pair", JSONObject().put("code", code))
     private fun pair() = attempt(pairing.code).json().getString("token")
 
@@ -628,6 +760,9 @@ class LanRelayTest {
         }
         override fun delivered(id: String) { delivered.add(id) }
         override fun remaining() = free
+        override fun find(id: String) = files.firstOrNull { it.id == id }
+        override fun findFile(size: Long, sha256: String?) =
+            files.firstOrNull { it.size == size && (sha256 == null || it.sha256 == sha256) }
         override fun acknowledge(id: String) = items.removeIf { it.id == id }
     }
 

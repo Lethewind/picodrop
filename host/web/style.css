@@ -250,6 +250,11 @@ textarea:focus-visible { outline: none; }
 [data-state="failed"] .meta, [data-state="unsure"] .meta { color: var(--bad); }
 .acts { display: flex; gap: 4px; }
 #returns-empty { padding: 4px 12px 14px 0; }
+#room { padding: 10px 12px 10px 0; border-top: 1px solid var(--hair); }
+#receipts-title { font-weight: 500; }
+#receipts li { display: flex; justify-content: space-between; gap: 16px; padding: 6px 12px 6px 0; font-size: .875rem; }
+#receipts .title { -webkit-line-clamp: 1; line-clamp: 1; }
+#receipts .soft { flex: none; }
 /* Pale layer: bytes hashed here. Bright layer: bytes the receiver confirmed, with a warm glow. */
 .bar { position: relative; height: 3px; margin: 10px 0 4px; border-radius: 2px; background: rgba(255, 255, 255, .1); }
 .bar i { position: absolute; inset: 0; border-radius: 2px; transform: scaleX(0); transform-origin: left; transition: transform .3s linear; }

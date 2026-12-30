@@ -15,7 +15,9 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import dev.lethewind.picodrop.DropItem
 import dev.lethewind.picodrop.Kind
-import dev.lethewind.picodrop.partner
+import dev.lethewind.picodrop.omnipack.OmniReport
+import dev.lethewind.picodrop.omnipack.isOmniPack
+import dev.lethewind.picodrop.omnipack.recommended
 import dev.lethewind.picodrop.videoType
 
 /** Type groups offered above the cards. Installers and other binaries only appear under ALL. */
@@ -31,11 +33,13 @@ internal enum class Shelf(val label: String) {
     }
 }
 
-/** Every word has to appear in the name, the message, the type or the recommended app. */
-internal fun DropItem.matches(query: String): Boolean {
+/** Every word has to appear in the name, a pack's title, the message, the type or the recommended app. */
+internal fun DropItem.matches(query: String, omniPacks: Boolean = true, pack: OmniReport? = null): Boolean {
     val words = query.split(Regex("\\s+")).filter { it.isNotEmpty() }
     if (words.isEmpty()) return true
-    val fields = listOfNotNull(name, text, Look.of(kind).label, partner?.label)
+    // The card shows a checked pack's title in place of its name.
+    val title = pack?.title?.takeIf { omniPacks && isOmniPack && !missing }
+    val fields = listOfNotNull(name, title, text, Look.of(kind).label, recommended(omniPacks)?.label)
     return words.all { word -> fields.any { it.contains(word, ignoreCase = true) } }
 }
 
@@ -102,6 +106,7 @@ internal class FilterBar(context: Context, private val onChange: () -> Unit, onC
     private fun chip(shelf: Shelf) = context.label(14f).apply {
         text = shelf.label
         gravity = Gravity.CENTER
+        minWidth = dp(56)
         setPadding(dp(14), 0, dp(14), 0)
         isClickable = true
         isFocusable = true

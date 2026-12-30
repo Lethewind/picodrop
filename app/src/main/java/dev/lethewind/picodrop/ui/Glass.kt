@@ -121,6 +121,7 @@ internal class Pill(context: Context) : TextView(context) {
         gravity = Gravity.CENTER
         maxLines = 1
         minHeight = dp(48)
+        minWidth = dp(64)
         isClickable = true
         isFocusable = true
         accessibilityDelegate = ButtonRole

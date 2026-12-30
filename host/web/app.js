@@ -186,11 +186,40 @@
   }
 
   /**
+   * Asks again after a pause, never twice at once. Failures double the pause up to [max].
+   * Once stopped it schedules nothing, whatever a request still in flight comes back with.
+   */
+  function createPoller({ ask, onResult = () => {}, base = 5000, max = 60000 }) {
+    let on = false;
+    let asking = false;
+    let timer = 0;
+    let delay = base;
+
+    async function run() {
+      clearTimeout(timer);
+      if (!on || asking) return;
+      asking = true;
+      let problem = null;
+      try { await ask(); } catch (error) { problem = error; }
+      asking = false;
+      if (!on) return;
+      delay = problem ? Math.min(delay * 2, max) : base;
+      onResult(problem);
+      timer = setTimeout(run, delay);
+    }
+
+    return {
+      start() { if (!on) { on = true; delay = base; } return run(); },
+      stop() { on = false; clearTimeout(timer); }
+    };
+  }
+
+  /**
    * Owns the bearer token and the queue. The token lives only in this closure:
    * it is never returned, stored, logged or placed in a URL.
    */
   function createSender({
-    fetch, onChange = () => {}, onSession = () => {}, onOutbox = () => {}, save = () => {}, backoff = 800
+    fetch, onChange = () => {}, onSession = () => {}, onOutbox = () => {}, onStatus = () => {}, save = () => {}, backoff = 800
   }) {
     const items = [];
     const outbox = new Map(); // what the headset offers, by id
@@ -265,6 +294,7 @@
       session = null;
       for (const run of old.runs) run.abort();
       outbox.clear();
+      onStatus(null);
       onSession({ paired: false, reason });
     }
 
@@ -397,6 +427,7 @@
           item.sent = offset;
         } catch (error) { throw missing(item, error); }
       } else {
+        if (await alreadyThere(item, mine, signal)) return;
         const reply = await json('POST', '/v1/uploads',
           { name: item.name, size, mime: file.type || 'application/octet-stream' }, auth);
         if (typeof reply.id !== 'string' || !reply.id || !isOffset(reply.offset, size)) throw new SendError('protocol');
@@ -443,7 +474,31 @@
         throw missing(item, error);
       }
       if (reply.sha256 !== item.digest) throw new SendError('protocol');
+      if (reply.duplicate === true) item.twin = typeof reply.name === 'string' ? reply.name : item.name;
       item.completing = false;
+    }
+
+    /** Asks by size first, so a file is only read ahead of sending when it may be there already. */
+    async function alreadyThere(item, mine, signal) {
+      if (item.size <= CHUNK || mine.noLookup) return false;
+      const auth = { token: mine.token, signal };
+      try {
+        const hint = await json('POST', '/v1/duplicates', { size: item.size }, auth);
+        if (hint.found !== true) return false;
+        item.note = '头显里有同样大小的文件，正在比对内容';
+        onChange(item);
+        await hashUpTo(item, item.size, signal);
+        item.digest ||= item.hasher.hex();
+        const match = await json('POST', '/v1/duplicates', { size: item.size, sha256: item.digest }, auth);
+        if (match.found !== true) return false;
+        item.twin = typeof match.name === 'string' ? match.name : item.name;
+        return true;
+      } catch (error) {
+        if (error.status === 401 || error.code === 'aborted' || error.code === 'file') throw error;
+        // The host relay and older headsets have no lookup. Sending the file always works.
+        if (error.status === 404) mine.noLookup = true;
+        return false;
+      }
     }
 
     /** 404 means the upload is gone: restart it, unless it may have been published already. */
@@ -507,6 +562,34 @@
       }
       for (const [id, entry] of outbox) if (!seen.has(id) && entry.state !== 'loading') outbox.delete(id);
       onOutbox();
+    }
+
+    /** Tray room and what became of this browser's own deliveries. */
+    async function refreshStatus() {
+      const mine = session;
+      if (!mine || mine.noStatus) return;
+      const run = new AbortController();
+      mine.runs.add(run);
+      try {
+        const reply = await request('GET', '/v1/status', { token: mine.token, signal: run.signal });
+        if (session === mine) onStatus(readStatus(reply));
+      } catch (error) {
+        if (error.status === 404) { mine.noStatus = true; return; }
+        if (error.status === 401 && session === mine) endSession('expired');
+        throw error;
+      } finally {
+        mine.runs.delete(run);
+      }
+    }
+
+    function readStatus({ capacity, remaining, receipts }) {
+      if (!isOffset(capacity, 1e6) || !isOffset(remaining, capacity) || !Array.isArray(receipts)) throw new SendError('protocol');
+      return {
+        capacity, remaining,
+        receipts: receipts.slice(0, 6)
+          .filter((one) => one && typeof one.name === 'string' && typeof one.state === 'string')
+          .map(({ name, state, receivedAt }) => ({ name, state, receivedAt: Number(receivedAt) || 0 }))
+      };
     }
 
     function readEntry(raw) {
@@ -618,14 +701,14 @@
     }
 
     return {
-      outbox, refreshOutbox, download, cancelDownload,
+      outbox, refreshOutbox, refreshStatus, download, cancelDownload,
       items, info, pair, forget: () => endSession('forgotten'), addFile, addText, retry, remove
     };
   }
 
   // Command-line checks load the logic without a page. Browsers never take this branch.
   if (typeof document === 'undefined') {
-    module.exports = { Sha256, classify, cleanCode, safeName, readDrop, createSender, explain, CHUNK };
+    module.exports = { Sha256, classify, cleanCode, safeName, readDrop, createSender, createPoller, explain, CHUNK };
     return;
   }
 
@@ -643,8 +726,6 @@
   let paired = false;
   const offers = new Map();
   let outboxTimer = 0;
-  let asking = false;
-
   const sender = createSender({
     fetch: (...args) => window.fetch(...args),
     onChange(item) {
@@ -654,11 +735,25 @@
     onOutbox() {
       if (!outboxTimer) outboxTimer = setTimeout(paintOutbox, 60);
     },
+    onStatus: paintStatus,
     save: saveFile,
     onSession
   });
 
   const say = (text) => { $('live').textContent = text; };
+
+  const poller = createPoller({
+    async ask() {
+      await sender.refreshOutbox();
+      await sender.refreshStatus();
+    },
+    onResult(error) {
+      $('returns-note').textContent = !error ? ''
+        : error.code === 'network' ? '暂时连不上头显，会自动重试' : explain(error);
+    }
+  });
+  document.addEventListener('visibilitychange', syncOutbox);
+  $('refresh').addEventListener('click', () => poller.start());
 
   // ---- connection and pairing
 
@@ -889,7 +984,8 @@
     switch (item.state) {
       case 'waiting': return `${isFile ? `${formatSize(item.size)}，` : ''}${paired ? '排队中' : '等待配对'}`;
       case 'finishing': return '已传完，正在核对完整性';
-      case 'done': return isFile ? `${formatSize(item.size)}，已送达，校验一致（${item.digest.slice(0, 8)}）` : '已送达';
+      case 'done': if (item.twin) return `头显里已有相同内容「${item.twin}」，没有重复存放`;
+        return isFile ? `${formatSize(item.size)}，已送达，校验一致（${item.digest.slice(0, 8)}）` : '已送达';
       case 'failed': case 'unsure': return item.note;
     }
     if (!isFile) return '正在发送';
@@ -970,7 +1066,14 @@
     const sent = files.reduce((sum, item) => sum + (item.state === 'done' ? item.size : item.sent), 0);
     const done = files.filter((item) => item.state === 'done').length;
     $('total').hidden = files.length < 2;
-    $('total').textContent = `${files.length} 个文件，已送达 ${done} 个，${formatSize(sent)} / ${formatSize(size)}`;
+    const parts = [`${files.length} 个文件，已送达 ${done} 个`, `${formatSize(sent)} / ${formatSize(size)}`];
+    const active = files.find((item) => item.state === 'sending' && item.rate);
+    if (active) {
+      const left = files.filter((item) => item.state === 'sending' || item.state === 'waiting')
+        .reduce((sum, item) => sum + item.size - item.sent, 0);
+      parts.push(`${formatSize(Math.round(active.rate))}/s`, formatLeft(left / active.rate));
+    }
+    $('total').textContent = parts.join('，');
   }
 
   function paintRow(item, row) {
@@ -993,7 +1096,7 @@
     row.drop.hidden = state === 'finishing';
     row.drop.textContent = state === 'waiting' || state === 'sending' ? '取消' : '移除';
     row.drop.setAttribute('aria-label', `${row.drop.textContent} ${item.name}`);
-    if (state === 'done') say(`${item.name} 已送达`);
+    if (state === 'done') say(item.twin ? `${item.name}：头显里已有相同内容` : `${item.name} 已送达`);
     if (state === 'failed' || state === 'unsure') say(`${item.name}：${item.note}`);
   }
 
@@ -1019,25 +1122,31 @@
     const show = paired && mode === 'headset';
     $('returns').hidden = !show;
     paintOutbox();
-    if (show) askOutbox();
+    if (show && !document.hidden) poller.start();
+    else poller.stop();
   }
 
-  async function askOutbox() {
-    if (asking || !paired || mode !== 'headset') return;
-    asking = true;
-    try {
-      await sender.refreshOutbox();
-      $('returns-note').textContent = '';
-    } catch (error) {
-      if (paired) $('returns-note').textContent = error.code === 'network' ? '暂时连不上头显，会自动重试' : explain(error);
-    } finally {
-      asking = false;
-    }
+  function paintStatus(status) {
+    $('room').hidden = !status;
+    const receipts = status ? status.receipts : [];
+    $('receipts-title').hidden = $('receipts').hidden = !receipts.length;
+    if (!status) return $('receipts').replaceChildren();
+    const used = status.capacity - status.remaining;
+    $('room').textContent = status.remaining
+      ? `托盘已用 ${used} / ${status.capacity}，还能放 ${status.remaining} 项` : '托盘已满，请先在头显里清理';
+    const states = { waiting: '已收到', done: '已处理', removed: '已移除', missing: '文件已失效' };
+    $('receipts').replaceChildren(...receipts.map((receipt) => {
+      const row = document.createElement('li');
+      const name = document.createElement('span');
+      const state = document.createElement('span');
+      name.className = 'title';
+      name.textContent = name.title = receipt.name;
+      state.className = 'soft';
+      state.textContent = states[receipt.state] || '已收到';
+      row.append(name, state);
+      return row;
+    }));
   }
-
-  setInterval(() => { if (!document.hidden) askOutbox(); }, 5000);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) askOutbox(); });
-  $('refresh').addEventListener('click', askOutbox);
 
   function saveFile(blob, name) {
     const link = document.createElement('a');

@@ -30,6 +30,7 @@ import dev.lethewind.picodrop.DropItem
 import dev.lethewind.picodrop.Kind
 import dev.lethewind.picodrop.Lane
 import dev.lethewind.picodrop.Pairing
+import dev.lethewind.picodrop.Repeat
 import dev.lethewind.picodrop.Transfer
 import dev.lethewind.picodrop.TrayActions
 import dev.lethewind.picodrop.TrayState
@@ -168,11 +169,12 @@ class DropTrayVisualTest {
         return image
     }
 
-    /** Every visible control label must fit, and every touch target must be at least 48dp tall. */
+    /** Every visible control label must fit, and every touch target must be at least 48dp each way. */
     private fun assertNothingClipped(name: String) {
         visible().filter { it.isClickable && it.isEnabled && it !is ItemCard }.forEach { view ->
             val label = (view as? TextView)?.text?.toString() ?: view.contentDescription
-            assertTrue("$name: small target $label ${view.height}", view.height >= 44)
+            assertTrue("$name: small target $label ${view.width}x${view.height}",
+                view.height >= tray.dp(48) && view.width >= tray.dp(48))
             if (view is TextView && view.layout != null && view !is android.widget.EditText) {
                 assertEquals("$name: truncated $label", 0, view.layout.getEllipsisCount(0))
             }
@@ -291,6 +293,7 @@ class DropTrayVisualTest {
         val link = item("short", Kind.URL, "链接", 2, 20, "https://b23.tv/Ab3Yu")
         val docs = items.filter { it.id in listOf("cbz", "pdf", "file") }
         show(state(listOf(text, link) + docs))
+        assertNotNull(find("文字 · B 站视频", card("bv")))
         snapshot("11-ecosystem")
         for (doc in docs) {
             tap(find("在 OmniRead 打开", card(doc.id)))
@@ -543,6 +546,72 @@ class DropTrayVisualTest {
         for (id in listOf("epub", "cbr")) { tap(find("在 OmniRead 打开", card(id))); expect("open:$id") }
         tap(card("photo").art); expect("open:photo")
         snapshot("17-recommendations")
+    }
+
+    @Test fun repeatedContentLeadsToTheExistingCard() {
+        val many = List(130) { item("n$it", Kind.FILE, "合成文件 $it.bin", it + 1L, 2048) } + items.last()
+        show(state(many))
+        tray.filters.search.setText("文件 1")
+        val repeat = Repeat("n100", "合成文件 100.bin", Lane.INBOX, now)
+        show(state(many).copy(repeat = repeat))
+        assertNotNull(find("托盘里已有相同内容：合成文件 100.bin"))
+        snapshot("18-repeat")
+        tap(find("定位")); settle()
+        assertFalse(tray.filters.active)
+        val bounds = Rect(0, 0, 1, 1)
+        tray.offsetDescendantRectToMyCoords(card("n100"), bounds)
+        assertTrue("on screen ${bounds.top}", bounds.top in 0 until height - 200)
+        assertFalse(visible().any { (it as? TextView)?.text?.startsWith("托盘里已有") == true })
+        // The other list, a compact window, an entry that is gone and a stale notice.
+        resize(720, 480)
+        show(state(many).copy(repeat = Repeat("out2", "空间截图-0142.png", Lane.OUTBOX, now)))
+        assertNothingClipped("compact repeat")
+        tap(find("定位")); settle()
+        assertEquals(setOf("out2"), shown())
+        show(state(many).copy(repeat = Repeat("gone", "旧.bin", Lane.INBOX, now)))
+        tap(find("定位"))
+        assertNotNull(find("这项内容已经不在托盘里"))
+        show(state(many).copy(repeat = Repeat("n1", "旧.bin", Lane.INBOX, now - 60_000)))
+        assertFalse(visible().any { (it as? TextView)?.text == "定位" })
+        expect()
+    }
+
+    @Test fun transfersShowSpeedAndTimeLeft() {
+        val mb = 1024L * 1024
+        val began = SystemClock.elapsedRealtime()
+        // Animation frames move the test clock too, so the bytes follow the clock: a steady 4 MB/s.
+        fun moving() = state(transfers = listOf(Transfer("t", "长视频.mkv",
+            (SystemClock.elapsedRealtime() - began) * 4 * mb / 1000, 400 * mb, Lane.INBOX)))
+        tray.render(moving())
+        repeat(24) {
+            idle(250)
+            tray.render(moving())
+        }
+        layout()
+        println("speed test: 24 steps of 250 ms took ${SystemClock.elapsedRealtime() - began} ms")
+        val text = visible().filterIsInstance<TextView>().map { it.text.toString() }.first { "B/s" in it }
+        val parts = checkNotNull(Regex("([\\d.]+) MB / 400 MB · \\d+% · ([\\d.]+) MB/s · 约剩 (\\d+) 分钟").matchEntire(text)) { text }
+        val speed = parts.groupValues[2].toDouble()
+        assertTrue(text, speed in 3.6..4.4)
+        assertEquals(text, (400 - parts.groupValues[1].toDouble()) / speed / 60, parts.groupValues[3].toDouble(), 1.1)
+        snapshot("19-transfer-speed")
+        idle(7000)
+        assertTrue(visible().filterIsInstance<TextView>().any { it.text.endsWith("等待数据") })
+    }
+
+    @Test fun speedIsAveragedAndTimeLeftReadsNaturally() {
+        val meter = RateMeter()
+        meter.add(0, 0)
+        assertEquals(null, meter.rate(500))
+        // Bursts of four seconds' worth still average out to 1000 B/s.
+        for (second in 1L..20L) meter.add(second / 2 * 2000, second * 1000)
+        assertTrue("${meter.rate(20_000)}", meter.rate(20_000)!! in 700..1300)
+        assertEquals(0L, meter.rate(26_000))
+        meter.add(10, 27_000)
+        assertEquals(null, meter.rate(27_100))
+        assertEquals("约剩 1 秒", leftLabel(0))
+        assertEquals("约剩 2 分钟", leftLabel(61))
+        assertEquals("约剩 1.5 小时", leftLabel(5400))
     }
 
     @Test fun labelsAreExact() {

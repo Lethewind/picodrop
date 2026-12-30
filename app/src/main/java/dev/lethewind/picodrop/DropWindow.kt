@@ -7,7 +7,11 @@ import android.content.Intent
 import android.net.Uri
 import android.view.DragEvent
 import android.widget.FrameLayout
+import dev.lethewind.picodrop.omnipack.OmniReport
+import dev.lethewind.picodrop.omnipack.isOmniPack
 import dev.lethewind.picodrop.ui.DropTray
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -20,6 +24,8 @@ internal class DropWindow(context: Context) : FrameLayout(context), TrayActions 
     private val tray = DropTray(context, this)
     private var observation: Job? = null
     private var dragCopies: MutableList<Job>? = null
+    /** Packs waiting for their check, so repeated taps launch once. */
+    private val opening = ConcurrentHashMap.newKeySet<String>()
 
     init {
         addView(tray, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
@@ -29,7 +35,10 @@ internal class DropWindow(context: Context) : FrameLayout(context), TrayActions 
         super.onAttachedToWindow()
         station.attach()
         observation = CoroutineScope(Dispatchers.Main.immediate).launch {
-            station.state.collect(tray::render)
+            station.state.collect {
+                tray.render(it)
+                station.inspect(it.items)
+            }
         }
     }
 
@@ -62,17 +71,47 @@ internal class DropWindow(context: Context) : FrameLayout(context), TrayActions 
     override fun autoExpire(enabled: Boolean) = station.pairing { autoExpire(enabled) }
 
     override fun open(item: DropItem) {
+        val pack = item.isOmniPack && station.state.value.omniPack
+        if (pack && !opening.add(item.id)) return
         station.edit {
-            val file = fileFor(item.id)
-            post {
-                try {
-                    val result = handoff.open(item, file)
-                    result.notice?.let(station::notice)
-                    if (result.done) markDone(item)
-                } catch (_: Exception) {
-                    station.notice("无法打开此内容，请检查可用应用")
+            val file = try {
+                fileFor(item.id)
+            } catch (failure: Exception) {
+                opening.remove(item.id)
+                throw failure
+            }
+            val sha = item.sha256
+            if (!pack || file == null || sha == null) {
+                post { handOver(item, file, null) }
+                return@edit
+            }
+            val report = station.inspector.request(sha) { file }
+            if (!report.isCompleted) station.notice("正在校验知识包…")
+            // Waiting here would hold up every other tray action.
+            CoroutineScope(Dispatchers.Main).launch {
+                val result = report.await()
+                // The card may have been cleared during the check, so look the file up again.
+                station.edit {
+                    val current = try {
+                        fileFor(item.id)
+                    } catch (failure: Exception) {
+                        opening.remove(item.id)
+                        throw failure
+                    }
+                    post { handOver(item, current, result) }
                 }
             }
+        }
+    }
+
+    private fun handOver(item: DropItem, file: File?, pack: OmniReport?) {
+        opening.remove(item.id)
+        try {
+            val result = handoff.open(item, file, pack)
+            result.notice?.let(station::notice)
+            if (result.done) markDone(item)
+        } catch (_: Exception) {
+            station.notice("无法打开此内容，请检查可用应用")
         }
     }
 
@@ -112,6 +151,8 @@ internal class DropWindow(context: Context) : FrameLayout(context), TrayActions 
     override fun pickFile() {
         context.startActivity(Intent(context, PickActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
+
+    override fun omniPack(enabled: Boolean) = station.omniPack(enabled)
 
     override fun sendUri(uri: Uri) {
         val job = station.send(uri)

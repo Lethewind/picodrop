@@ -6,6 +6,7 @@ import dev.lethewind.picodrop.DropQueue
 import dev.lethewind.picodrop.Kind
 import dev.lethewind.picodrop.Lane
 import dev.lethewind.picodrop.Pairing
+import dev.lethewind.picodrop.QUEUE_CAPACITY
 import dev.lethewind.picodrop.Relay
 import dev.lethewind.picodrop.Transfer
 import dev.lethewind.picodrop.webLink
@@ -13,6 +14,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.IOException
 import java.net.InetAddress
 import java.util.concurrent.ConcurrentHashMap
 
@@ -21,7 +23,8 @@ class LanRelay internal constructor(
     private val queue: DropQueue,
     onPairing: (Pairing) -> Unit,
     private val onProgress: (String, Transfer?) -> Unit,
-    private val now: () -> Long
+    private val now: () -> Long,
+    private val onRepeat: (DropItem) -> Unit = {}
 ) : Relay {
     constructor(
         context: Context,
@@ -32,8 +35,10 @@ class LanRelay internal constructor(
 
     private val assets = context.assets
     private val pairings = Pairings(context, now(), onPairing)
-    private val uploads = Uploads(File(context.filesDir, "staging"), queue, now, onProgress)
+    private val uploads = Uploads(File(context.filesDir, "staging"), queue, now, onProgress, ::received)
     private val downloads = ConcurrentHashMap.newKeySet<String>()
+    /** What each paired device delivered lately. Kept in memory, and dropped with its access. */
+    private val receipts = mutableMapOf<String, ArrayDeque<Receipt>>()
     private val server = HttpServer(::handle, ::expire)
     private var started = false
     private var closed = false
@@ -65,6 +70,7 @@ class LanRelay internal constructor(
         if (closed) return
         uploads.expire(now()) { false }
         pairings.revokeAll()
+        receipts.clear()
     }
 
     @Synchronized
@@ -88,7 +94,58 @@ class LanRelay internal constructor(
         if (closed) return
         val time = now()
         pairings.expire(time)
+        receipts.keys.retainAll(pairings::active)
         uploads.expire(time, pairings::active)
+    }
+
+    private fun received(owner: String, item: DropItem, repeated: Boolean) {
+        remember(owner, item)
+        if (repeated) onRepeat(item)
+    }
+
+    @Synchronized
+    private fun remember(owner: String, item: DropItem) {
+        if (closed || !pairings.active(owner)) return
+        val list = receipts.getOrPut(owner) { ArrayDeque() }
+        list.removeAll { it.id == item.id }
+        list.addFirst(Receipt(item.id, item.kind, item.name, item.size, now()))
+        while (list.size > RECEIPTS) list.removeLast()
+    }
+
+    /** Tray room, and the fate of this device's own deliveries. Nothing about anybody else's. */
+    private fun status(owner: String): JSONObject {
+        val recent = synchronized(this) {
+            checkAccess(owner)
+            receipts[owner].orEmpty().toList()
+        }
+        val list = JSONArray()
+        for (receipt in recent) {
+            val item = queue.find(receipt.id)
+            val state = when {
+                item == null -> "removed"
+                item.missing -> "missing"
+                item.done -> "done"
+                else -> "waiting"
+            }
+            list.put(JSONObject().put("id", receipt.id).put("kind", receipt.kind.name.lowercase())
+                .put("name", receipt.name).put("size", receipt.size).put("receivedAt", receipt.at).put("state", state))
+        }
+        return JSONObject().put("capacity", QUEUE_CAPACITY).put("remaining", queue.remaining().coerceIn(0, QUEUE_CAPACITY))
+            .put("receipts", list)
+    }
+
+    /** Lets a sender skip a large file the tray already holds. A size alone only earns a hint. */
+    private fun lookUp(owner: String, metadata: JSONObject): JSONObject {
+        val size = metadata.opt("size")
+        if ((size !is Int && size !is Long) || (size as Number).toLong() <= 0) fail(400, "Invalid file size")
+        val digest = if (metadata.isNull("sha256")) null else metadata.string("sha256")
+        if (digest != null && !DIGEST.matches(digest)) fail(400, "Invalid digest")
+        checkAccess(owner)
+        val item = queue.findFile(size.toLong(), digest)
+        val reply = JSONObject().put("found", item != null)
+        if (item == null || digest == null) return reply
+        received(owner, item, true)
+        return reply.put("id", item.id).put("name", item.name)
     }
 
     @Synchronized
@@ -136,8 +193,15 @@ class LanRelay internal constructor(
                     checkAccess(owner)
                     uploads.create(owner, metadata)
                 }
-                response.json(result)
+                try {
+                    response.json(result)
+                } catch (error: IOException) {
+                    uploads.abandon(result.getString("id"))
+                    throw error
+                }
             }
+            target == "/v1/duplicates" && request.method == "POST" -> response.json(lookUp(owner, request.json()))
+            target == "/v1/status" && request.method == "GET" -> response.json(status(owner))
             target.startsWith("/v1/uploads/") -> response.json(uploads.handle(owner, request))
             target == "/v1/outbox" && request.method == "GET" -> {
                 val items = JSONArray()
@@ -171,7 +235,9 @@ class LanRelay internal constructor(
         }
         checkAccess(owner)
         if (queue.remaining() <= 0) fail(507, "Tray full")
-        return JSONObject().put("id", queue.receiveText(kind, text).id)
+        val item = queue.receiveText(kind, text)
+        remember(owner, item)
+        return JSONObject().put("id", item.id)
     }
 
     private fun DropItem.metadata() = JSONObject()
@@ -207,7 +273,11 @@ class LanRelay internal constructor(
         }
     }
 
+    private class Receipt(val id: String, val kind: Kind, val name: String, val size: Long, val at: Long)
+
     private companion object {
+        const val RECEIPTS = 6
+        val DIGEST = Regex("[0-9a-f]{64}")
         val ID = Regex("[a-zA-Z0-9._~-]+")
     }
 }

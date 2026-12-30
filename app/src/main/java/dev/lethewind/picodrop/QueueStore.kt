@@ -10,6 +10,8 @@ import java.io.IOException
 import java.io.InputStream
 import java.util.UUID
 
+internal const val QUEUE_CAPACITY = 256
+
 /**
  * A single store serializes mutations for the process. Blob names are generated locally.
  * Sending a file back adds a second reference to the same immutable bytes.
@@ -79,8 +81,21 @@ internal class QueueStore(
         }
 
     @Synchronized
-    override fun remaining(): Int = CAPACITY -
+    override fun remaining(): Int = QUEUE_CAPACITY -
         readableDatabase.compileStatement("SELECT count(*) FROM drops").use { it.simpleQueryForLong() }.toInt()
+
+    @Synchronized
+    override fun find(id: String): DropItem? = query("id=?", arrayOf(id)).singleOrNull()
+
+    @Synchronized
+    override fun findFile(size: Long, sha256: String?): DropItem? = findFile(size, sha256, Lane.INBOX)
+
+    /** Entries whose bytes are lost do not count: the content has to be sent again. */
+    @Synchronized
+    fun findFile(size: Long, sha256: String?, lane: Lane): DropItem? = (
+        if (sha256 == null) query("lane=? AND size=? AND sha IS NOT NULL", arrayOf(lane.name, "$size"))
+        else query("lane=? AND size=? AND sha=?", arrayOf(lane.name, "$size", sha256))
+    ).firstOrNull { !it.missing }
 
     private fun insert(item: DropItem, blob: String? = null) {
         if (remaining() <= 0) throw IOException("Queue full")
@@ -214,6 +229,4 @@ internal class QueueStore(
         publish()
         return true
     }
-
-    private companion object { const val CAPACITY = 256 }
 }

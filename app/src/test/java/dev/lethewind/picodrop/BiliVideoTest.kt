@@ -47,6 +47,26 @@ class BiliVideoTest {
         }
     }
 
+    @Test fun findsTheLinkInsideRealShareTexts() {
+        val short = "https://b23.tv/aB3dE9x"
+        val video = "https://www.bilibili.com/video/$bvid"
+        mapOf(
+            "【山间晨雾 4K-哔哩哔哩】 $short" to short,
+            "【标题】$short 复制后打开 App 观看\n第二行" to short,
+            "Vlog 3$short" to short, "vlog$short" to short, "a-$short" to short,
+            "https://b23.tv/$bvid" to video,
+            "山间晨雾_${bvid}_哔哩哔哩" to video, "#$bvid# 推荐" to video,
+            ("长文案。".repeat(2000) + "\n" + short) to short,
+            "官网 https://example.test/a 视频 $short" to short
+        ).forEach { (text, url) -> assertEquals(text.takeLast(80), url, BiliVideo.parse(text)?.url) }
+    }
+
+    @Test fun ignoresLinksCarriedAsParametersOfOtherSites() {
+        listOf("https://example.test/go?url=https://b23.tv/aB3dE9x", "example.test/go?url=https://b23.tv/aB3dE9x",
+            "https://example.test/https://www.bilibili.com/video/$bvid", "ftp://bilibili.com/video/$bvid"
+        ).forEach { assertNull(it, BiliVideo.parse(it)) }
+    }
+
     @Test fun rejectsWrongLengthCaseAndNonAsciiOrNonAlphanumericCharacters() {
         listOf(
             "BV123456789", "BV12345678901",

@@ -36,6 +36,18 @@ omniread://open?uri=<encodedContentUri>&title=<encodedTitle>&kind=<pdf|comic>
 
 将完整的 FileProvider Uri 和原文件名分别作为 `uri`、`title` 传给 `Uri.Builder.appendQueryParameter`，由 Android 逐值编码。接收端用 `getQueryParameter` 读取一次，保留内层 Uri 自身的转义。DeepLink 的 Intent 类型留空，文件 Uri 同时放入 `ClipData`。文件入口直接使用 `setDataAndType(contentUri, mime)`。两个包均不可用时，提示用户选择其他应用，用系统选择器承载未指定包名的文件 `ACTION_VIEW`。
 
+## PicoDrop → OmniRead：知识包（.omnipack）
+
+格式与校验规则见 [OmniPack 契约](OMNIPACK_CONTRACT.md)。开关「知识包直达 OmniRead」在「连接电脑」卡片上，默认开启；关闭后 `.omnipack` 与 1.3.0 完全一致（普通文件、原 MIME、系统选择器）。
+
+* 按扩展名识别，忽略大小写。队列里仍是 `file` 类型，数据库版本不变，收发与回传不受校验结果影响。
+* 校验在后台只读进行，结果按条目 SHA-256 缓存在内存中，重启后重新计算。点按打开时若尚未校验完，先校验再启动。
+* 投递沿用 DeepLink（`kind=pdf`）优先、文件意图兜底，MIME 为 `application/zip`。两种意图都带 `dev.lethewind.omnipaper.CONTRACT`（int 1）与 `dev.lethewind.omnipaper.SHA256`（整包 hex）。
+* 只投给 `<application>` 声明了 `dev.lethewind.omniread.OMNIPACK_VERSION` ≥ 1 的 OmniRead。装的都是旧版时提示升级，不交出文件。
+* 结构、清单或 PDF 不合格时不交给 OmniRead，提示原因，经系统选择器（排除 OmniRead）按原 MIME 打开。仅版面或简报不合格时照常投递，卡片与提示标明降级。
+
+端到端测试的交换目录用 `-PomnipackExchange=<绝对路径>` 指定，缺省使用内置样例并写到 `app/build/omnipack-exchange/`。
+
 ## PicoDrop → BiliSpace
 
 「在 BiliSpace 打开」识别 `text` 和 `url` 的完整正文。可有中英文分享文案、括号和句末标点。域名可带 HTTP(S) 前缀。BV 前缀区分大小写，后接恰好十位 ASCII 字母或数字，保留原始大小写。
@@ -43,6 +55,7 @@ omniread://open?uri=<encodedContentUri>&title=<encodedTitle>&kind=<pdf|comic>
 | 输入 | 规范 URL | 传入参数 |
 | --- | --- | --- |
 | 独立 `BV[0-9A-Za-z]{10}` 或 `bilibili.com/video/<BV>`，含 www 和 m 域名 | `https://www.bilibili.com/video/<BV>` | `bvid`、`url` |
+| `b23.tv/<BV>` | `https://www.bilibili.com/video/<BV>` | `bvid`、`url` |
 | 仅有 `b23.tv/<短码>` | `https://b23.tv/<短码>` | `url` |
 
 ```text
@@ -50,7 +63,7 @@ bilispace://play?bvid=BV1aB2c3D4e5&url=https%3A%2F%2Fwww.bilibili.com%2Fvideo%2F
 bilispace://play?url=https%3A%2F%2Fb23.tv%2FaB3dE9x
 ```
 
-有多个候选时取首个有效 BV，只有短链时取第一条。解析在本地完成，短链交给接收方解析。只传规范 URL 和可用的 BV 号，查询串、分享文案与片段留在原条目内。播放 Intent 无文件授权。两个包均不可用时，改用 `ACTION_VIEW` 加 `CATEGORY_BROWSABLE` 打开规范 HTTPS 链接并轻提示。浏览器启动失败时复制该链接并提示。普通文字仍可点按复制，普通网址仍交给浏览器。
+链接可紧贴在标题之后，BV 号两侧可有 `#`、`_` 或 `-`。作为其他网站网址参数出现的链接不识别。有多个候选时取首个有效 BV，只有短链时取第一条。解析在本地完成，短链交给接收方解析。只传规范 URL 和可用的 BV 号，查询串、分享文案与片段留在原条目内。播放 Intent 无文件授权。两个包均不可用时，改用 `ACTION_VIEW` 加 `CATEGORY_BROWSABLE` 打开规范 HTTPS 链接并轻提示。浏览器启动失败时复制该链接并提示。普通文字仍可点按复制，普通网址仍交给浏览器。
 
 ## PicoDrop → VibeWindow
 
